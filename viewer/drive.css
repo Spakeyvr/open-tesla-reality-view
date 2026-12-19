@@ -1,0 +1,159 @@
+* { box-sizing: border-box }
+:root {
+  font: 14px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #f3f5f8;
+  background: #101317;
+  font-variant-numeric: tabular-nums;
+  --subtle: #a4afbd;
+  --blue: #79b4fe;
+  --edge: #343c47;
+  --gap: clamp(6px, .7vw, 13px);
+  --pad: clamp(14px, 2.4vw, 50px);
+}
+[hidden],.defs {display: none !important}
+body {margin: 0}
+button,select,a {color: inherit; background: none; font: inherit; border: 0; cursor: pointer; touch-action: manipulation}
+button {padding: 0}
+a {text-decoration: none}
+button,a {transition: background-color .18s, color .18s, opacity .18s}
+button,a,.picker {display: inline-flex; align-items: center; justify-content: center}
+:focus-visible {outline: 2px solid #86bdff; outline-offset: 3px}
+svg {width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round}
+.filled {fill: currentColor; stroke-width: 1}
+#deck {
+  width: min(100% - 2*var(--pad), (100dvh - 186px)*2.29, 2500px);
+  min-width: min(92vw, 900px);
+  display: grid;
+  align-content: center;
+  min-height: 100dvh;
+  margin: 0 auto;
+  padding: 14px 0;
+  gap: clamp(12px, 2vh, 23px)
+}
+#deck:fullscreen {background: #090b0e; width: 100%; padding-inline: var(--pad)}
+header,.controls {display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center}
+header {min-height: 42px; gap: 12px}
+.brand,.actions,.controls>div,.clock,.sequence {display: flex; align-items: center}
+.brand {gap: 10px}
+.brand svg {color: var(--blue); width: 26px; height: 26px}
+.brand h1 {font-size: clamp(17px, 1.45vw, 26px); margin: 0; letter-spacing: -.04em; font-weight: 580}
+.brand span,.sequence small {color: var(--subtle); font: 600 10px/1.3 ui-monospace, monospace; letter-spacing: .07em}
+.brand span {border: 1px solid var(--edge); padding: 3px 6px; border-radius: 5px}
+.actions,.right {justify-content: flex-end; gap: 13px}
+nav {display: flex; justify-content: center; padding: 3px; border-radius: 12px; background: #20252c}
+nav button {min-width: 90px; color: var(--subtle); height: 32px; border-radius: 9px; font-size: 13px; font-weight: 540}
+nav button[aria-pressed=true] {background: #39414c; color: #fff; box-shadow: 0 1px 5px #0002}
+nav button:hover,.icon:hover {color: white}
+.icon {border-radius: 100%; width: 36px; height: 36px; color: #b7c1ce}
+.icon:hover,.picker:hover {background: #ffffff10}
+#open3d {font-weight: 560; font-size: 13px; padding: 9px 14px; color: #ecf4ff; background: #243f63; gap: 9px; border-radius: 10px}
+#open3d:hover {background: #2e5486}
+#open3d svg {width: 15px; height: 15px; stroke-width: 2.3}
+.layout {display: grid; grid-template-columns: minmax(0,1fr) 22.25%; gap: var(--gap)}
+.stage,.pane,aside button {position: relative; overflow: hidden; background: #080b10}
+.stage {display: flex; aspect-ratio: 16/9; width: 100%; border-radius: 15px; isolation: isolate; cursor: pointer}
+.pane {flex: 1 1 0; min-width: 0}
+video,#source {position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: cover; background: #090c10}
+[data-mode="replay"] #sourcePane,[data-mode="camera"] #replayPane {display: none}
+[data-mode="camera"] #source {object-fit: contain}
+[data-mode="split"] #sourcePane {border-right: 2px solid #101317}
+.pane::after {content: ""; position: absolute; inset: auto 0 0; height: 18%; background: linear-gradient(transparent, #0005); pointer-events: none}
+.caption,aside span {position: absolute; z-index: 1; bottom: 17px; left: 21px; color: white; font-weight: 550; text-shadow: 0 1px 4px #000a}
+.readout {position: absolute; top: 0; left: 0; padding: 2.8% 3.2% 5% 3%; background: radial-gradient(ellipse at top left, #0006,transparent 71%); min-width: 32%; pointer-events: none}
+#units {pointer-events: all; flex-direction: column; font-size: clamp(34px, 4.65vw, 105px); line-height: 1; font-weight: 450; text-shadow: 0 1px 10px #0004}
+#units strong {font-weight: 490; letter-spacing: -.055em}
+#units small {font-size: .24em; font-weight: 520; margin-top: 4px}
+#jump,#error {background: #12161dec; position: absolute; right: 16px; top: 16px; padding: 8px 13px; border-radius: 8px; color: #ffce86; font-size: 13px; max-width: 62%}
+#start {position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); width: 70px; height: 70px; background: #11171fb8; border-radius: 100%; backdrop-filter: blur(12px); border: 1px solid #ffffff36}
+#start svg {width: 32px; height: 32px; margin-left: 3px}
+#start:hover {background: #172330de}
+#feeds {display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 2fr 1fr 1fr 2fr; gap: var(--gap)}
+#feeds button {border-radius: 10px; text-align: left; min-width: 0; background: #05080b}
+#feeds button::after {content: ""; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(transparent 62%, #0008); border: 2px solid transparent}
+#feeds button:hover::after {border-color: #ffffff90}
+#feeds [aria-pressed=true]::after {border-color: var(--blue)}
+#feeds button:first-child,#feeds button:last-child {grid-column: span 2}
+#feeds span {bottom: 7px; left: 10px; font-size: clamp(10px, .85vw, 15px); line-height: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: calc(100% - 15px)}
+#transport {display: grid; gap: 9px}
+.plot {position: relative; height: clamp(32px, 4vh, 48px); border-bottom: 1px solid var(--edge)}
+#chart,#marks,#scrub {position: absolute; width: 100%; height: 100%; inset: 0; padding: 0; margin: 0; border: 0}
+#chart {stroke: none; stroke-width: 0}
+#scrub {opacity: 0; cursor: ew-resize; touch-action: none}
+.plot:focus-within {box-shadow: 0 0 0 2px var(--blue)}
+#marks i {position: absolute; background: #ffffff3b; width: 1px; bottom: 0; height: 45%}
+#marks i.skip {height: 74%; background: #f4b161; width: 2px}
+#cursor {height: calc(100% + 6px); width: 2px; position: absolute; top: -3px; background: var(--blue); pointer-events: none; transform: translateX(-50%)}
+#cursor::before {content: ""; position: absolute; top: -3px; left: 50%; transform: translateX(-50%); width: 8px; height: 8px; border-radius: 100%; background: #a4cbff}
+#hover {position: absolute; bottom: calc(100% + 9px); white-space: nowrap; transform: translateX(-50%); font-size: 12px; background: #12171ff2; color: #fff; padding: 6px 10px; border-radius: 7px; pointer-events: none}
+.controls {height: 46px; gap: 12px}
+.left,.transport-buttons {gap: clamp(10px,1.4vw,28px)}
+.clock,.sequence {gap: 7px; white-space: nowrap; font-size: 13px; color: var(--subtle)}
+.clock b {color: white; font-weight: 520}
+#toggle {width: 44px; height: 44px; color: #101317; background: #f3f6fa; border-radius: 100%}
+#toggle:hover {background: #cde3ff}
+.picker {position: relative; color: #dae0e8; border-radius: 8px; min-width: 0; max-width: 225px; font-size: 13px}
+.picker select {appearance: none; height: 33px; width: 100%; padding: 0 27px 0 8px; font-size: inherit; text-overflow: ellipsis}
+.picker svg {position: absolute; width: 14px; height: 14px; right: 6px; pointer-events: none}
+#rate {min-width: 70px}
+dialog {width: min(92vw, 490px); padding: 24px; border: 1px solid #454d58; color: #d3dae2; background: #1b2028; border-radius: 17px; line-height: 1.52}
+dialog::backdrop {background: #020407a6; backdrop-filter: blur(8px)}
+dialog h2 {margin: 0 0 16px; font-size: 21px; color: white}
+#close {float: right}
+#gaps {display: flex; gap: 8px; flex-wrap: wrap}
+#gaps button {background: #343840; font-size: 12px; padding: 6px 8px; color: #ffcf8e; border-radius: 8px}
+#gaps button:hover {background: #505660}
+#credits {font-size: 12px; color: var(--subtle)}
+#credits a {color: var(--blue)}
+kbd {border-radius: 4px; background: #ffffff14; padding: 1px 4px}
+@media (max-width: 940px) {
+  #deck {width: calc(100% - 2*var(--pad)); min-width: 0; gap: 12px}
+  .layout {grid-template-columns: 1fr}
+  #feeds {grid-template-columns: repeat(6,minmax(0,1fr)); grid-template-rows: none}
+  #feeds button,#feeds button:first-child,#feeds button:last-child {grid-column: auto; aspect-ratio: 1.54}
+  #feeds span {font-size: 10px; left: 6px}
+  .brand span,.sequence {display: none}
+  .actions {gap: 5px}
+  nav button {min-width: 74px}
+}
+@media (max-width: 690px) {
+  header {grid-template-columns: 1fr auto; gap: 11px 6px}
+  .brand {gap: 7px}
+  .brand svg {width: 22px}
+  .actions {grid-column: 2; grid-row: 1}
+  nav {grid-row: 2; grid-column: span 2}
+  nav button {flex: 1; min-width: auto; height: 30px}
+  #open3d {padding: 8px 10px; gap: 3px}
+  .stage {border-radius: 11px}
+  #feeds {grid-template-columns: repeat(3,minmax(0,1fr))}
+  #feeds button {border-radius: 8px}
+  .caption {bottom: 9px; left: 12px; font-size: 12px}
+  #start {width: 44px; height: 44px}
+  #start svg {width: 21px; height: 21px}
+  #jump {font-size: 10px; right: 7px; top: 7px; padding: 5px}
+  #units small {font-size: 10px}
+  .controls {display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; height: auto}
+  .left {width: 100%; justify-content: space-between}
+  .right {gap: 5px}
+  #transport {gap: 4px}
+  .plot {height: 38px}
+  .picker {max-width: 50vw}
+  .transport-buttons {gap: 12px}
+}
+@media (orientation: landscape) and (max-height: 535px) {
+  #deck {padding-block: 4px; gap: 5px; width: min(97vw, (100dvh - 120px)*2.29); min-width: 0}
+  header {display: flex; justify-content: space-between; min-height: 30px}
+  .layout {grid-template-columns: 1fr 22.25%}
+  #feeds {grid-template-columns: 1fr 1fr; grid-template-rows: 2fr 1fr 1fr 2fr; gap: 3px}
+  #feeds button,#feeds button:first-child,#feeds button:last-child {aspect-ratio: auto}
+  #feeds button:first-child,#feeds button:last-child {grid-column: span 2}
+  #feeds span,.sequence,.brand svg,.brand span,.left .picker,#info {display:none}
+  .brand h1 {font-size: 14px}
+  nav button {font-size: 11px; height: 24px; padding: 0 9px; min-width: 0}
+  #open3d {font-size: 11px; padding: 5px}
+  #transport {gap: 0}
+  .plot {height: 22px}
+  .controls {flex-wrap: nowrap; height: 38px}
+  #toggle {width: 34px; height: 34px}
+  .left {width: auto}
+  .clock,.right .picker {font-size: 11px}
+}

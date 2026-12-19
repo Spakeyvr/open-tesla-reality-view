@@ -633,6 +633,7 @@ const RIB_RGB = new THREE.Color(0x3d7bff);
 function updateRibbon(t) {
   const pos = ribbonGeo.attributes.position.array, col = ribbonGeo.attributes.color.array;
   const s0 = arcAt(t) - CAR.camZ; // car centre, metres along the path
+  const end = Math.min(RIB.end, ARC.len - s0); // taper before the last observed road point
   const P = new THREE.Vector3(), F = new THREE.Vector3(), side = new THREE.Vector3();
   for (let i = 0; i < RIB.n; i++) {
     const u = i / (RIB.n - 1), d = RIB.start + (RIB.end - RIB.start) * u, at = s0 + d;
@@ -641,9 +642,8 @@ function updateRibbon(t) {
     P.addScaledVector(UP, 0.03 * M);
     P.clone().add(side).toArray(pos, i * 6);
     P.clone().sub(side).toArray(pos, i * 6 + 3);
-    const fadeIn = clamp((d - RIB.start) / RIB.fadeIn, 0, 1), fadeOut = clamp((RIB.end - d) / RIB.fadeOut, 0, 1);
-    const past = at > ARC.len ? 0 : 1; // nothing beyond the recorded path
-    const a = 0.72 * fadeIn * fadeOut ** 1.4 * past;
+    const fadeIn = clamp((d - RIB.start) / RIB.fadeIn, 0, 1), fadeOut = clamp((end - d) / RIB.fadeOut, 0, 1);
+    const a = 0.72 * fadeIn * fadeOut ** 1.4;
     for (const o of [i * 8, i * 8 + 4]) { col[o] = RIB_RGB.r; col[o + 1] = RIB_RGB.g; col[o + 2] = RIB_RGB.b; col[o + 3] = a; }
   }
   ribbonGeo.attributes.position.needsUpdate = true;
@@ -1002,7 +1002,7 @@ sceneReady.then(() => {
   if (Number.isFinite(t)) seek(t);
   if (["chase", "driver", "free", "drone", "drive"].includes(cam)) { setMode(cam); blend = null; }
   if (cam === "drive") return; // straight into drive mode: no replay autoplay, no intro
-  if (!REDUCED_MOTION) setPlaying(true);
+  if (!REDUCED_MOTION && Q.get("paused") !== "1") setPlaying(true);
   if (!REDUCED_MOTION && Q.get("intro") !== "0" && !HASH.has("t") && !HASH.has("cam")) intro = { t: 0 };
 }, () => {});
 function telAt(t) {
@@ -1043,6 +1043,7 @@ function fmtDate(t) {
 }
 let kmh = false;
 try { kmh = localStorage.getItem("otrv.units") === "kmh"; } catch {}
+if (["mph","kmh"].includes(Q.get("units"))) kmh = Q.get("units") === "kmh";
 $("unit").onclick = () => { kmh = !kmh; try { localStorage.setItem("otrv.units", kmh ? "kmh" : "mph"); } catch {} };
 const AP_LABEL = { SELF_DRIVING: "self-driving", AUTOSTEER: "autosteer", TACC: "cruise" };
 // tint Autopilot-engaged spans on the scrubber

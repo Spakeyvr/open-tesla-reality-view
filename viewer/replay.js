@@ -38,17 +38,20 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
     }));
     look.adoptOverlay(surface);
   }
+  const data = features?.traffic ? await fetch("traffic.json").then(r => r.json()) : null;
   const backdrop = features?.backdrop && new URLSearchParams(location.search).get("detail") !== "0"
-    ? await makeBackdrop(THREE, scene, look, texture) : null;
+    ? await makeBackdrop(THREE, scene, look, texture, data?.signals?.depth) : null;
   const vehicles = [];
-  if (features?.traffic) {
-    const data = await fetch("traffic.json").then(r => r.json());
+  let updateLights;
+  if (data) {
+    if (data.signals) updateLights = await signals(THREE, data.signals, scene, look, texture, up);
     const sheets = await Promise.all((data.pages ?? []).map(texture));
     for (const track of data.tracks) {
       if (track.frames?.length < 2) continue;
       const photo = track.kind === "cutout";
-      if (!photo && track.kind !== "boxTruck") continue;
-      const body = photo ? roadUser(THREE, sheets, data.sheet) : await boxTruck(THREE, track, texture);
+      if (!photo && !["boxTruck", "hull"].includes(track.kind)) continue;
+      const body = photo ? roadUser(THREE, sheets, data.sheet)
+        : track.kind === "hull" ? visualHull(THREE, track) : await boxTruck(THREE, track, texture);
       body.scale.setScalar(M);
       look.adoptOverlay(body);
       scene.add(body);
@@ -61,6 +64,7 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
   return {
     update(t, show, driving, distance = null, wait = false) {
       surface.visible = show;
+      updateLights?.(t, show && !driving);
       for (const { body, frames, photo } of vehicles) {
         body.visible = show && !driving && t >= frames[0].t && t <= frames.at(-1).t;
         if (!body.visible) continue;
@@ -86,27 +90,57 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
   };
 }
 
+async function signals(T, data, scene, look, texture, up) {
+  const lamps = await Promise.all(data.panels.map(async panel => {
+    const states = await Promise.all(panel.states.map(async s => ({ at: s.at, map: await texture(s.map) })));
+    const material = new T.MeshBasicMaterial({ map: states[0].map, toneMapped: false });
+    const mesh = new T.Mesh(new T.PlaneGeometry(...panel.size), material);
+    mesh.position.fromArray(panel.p);
+    mesh.up.copy(up);
+    mesh.lookAt(mesh.position.clone().add(new T.Vector3(...panel.f)));
+    look.adoptOverlay(mesh);
+    scene.add(mesh);
+    return { mesh, states };
+  }));
+  return (time, show) => {
+    const index = Math.floor(time * data.fps + 0.0001);
+    for (const { mesh, states } of lamps) {
+      mesh.visible = show;
+      mesh.material.map = states.findLast(s => s.at <= index)?.map ?? states[0].map;
+    }
+  };
+}
+
 // Each incoming texture has a metric depth grid and a calibrated pinhole pose.
 // Construct a surface in the scene's world coordinates, not a screen-aligned image.
 function depthMesh(T, frame, map) {
   const [cols, rows] = frame.dims, [x0, y0, x1, y1] = frame.frustum;
   const r = frame.R, c = frame.c, z = atob(frame.depth);
-  const xyz = [], uv = [], faces = [];
+  const xyz = [], uv = [], faces = [], colors = [];
   for (let i = 0; i < rows; ++i) for (let j = 0; j < cols; ++j) {
     const k = i * cols + j, u = j / (cols - 1), v = i / (rows - 1);
     const d = (z.charCodeAt(2 * k) + 256 * z.charCodeAt(2 * k + 1)) / 100;
     const x = x0 + u * (x1 - x0), y = y0 + v * (y1 - y0);
     for (let a = 0; a < 3; ++a) xyz.push(c[a] + d * (x * r[a] + y * r[3 + a] + r[6 + a]));
     uv.push(u, 1 - v);
+    if (frame.underlay) {
+      // Another point on the recorded trajectory sees past the narrow gaps
+      // between the front camera and the pillars. Limit the extra view to the
+      // edges of its frustum and avoid projecting close objects through the eye.
+      const smooth = T.MathUtils.smoothstep;
+      const edge = frame.offset < 0 ? smooth(Math.abs(u - 0.5), 0.16, 0.32) : 1;
+      colors.push(1, 1, 1, edge * smooth(d, Math.abs(frame.offset) + 10, Math.abs(frame.offset) + 24));
+    }
     if (i + 1 < rows && j + 1 < cols)
       faces.push(k, k + cols, k + 1, k + 1, k + cols, k + cols + 1);
   }
   const geometry = new T.BufferGeometry();
   geometry.setAttribute("position", new T.Float32BufferAttribute(xyz, 3));
   geometry.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+  if (frame.underlay) geometry.setAttribute("color", new T.Float32BufferAttribute(colors, 4));
   geometry.setIndex(faces);
   geometry.computeVertexNormals();
-  const material = new T.MeshBasicMaterial({ map, transparent: true, depthWrite: false,
+  const material = new T.MeshBasicMaterial({ map, transparent: true, vertexColors: !!frame.underlay, depthWrite: false,
     toneMapped: false, side: T.DoubleSide });
   material.forceSinglePass = true;
   const mesh = new T.Mesh(geometry, material);
@@ -114,8 +148,14 @@ function depthMesh(T, frame, map) {
   return mesh;
 }
 
-async function makeBackdrop(T, scene, look, texture) {
+async function makeBackdrop(T, scene, look, texture, corrections) {
   const sources = Object.values(await fetch("backdrop.json").then(r => r.json())).filter(x => x.length);
+  if (corrections) for (const frames of sources) for (const frame of frames) {
+    if (corrections[frame.map]) frame.depth = corrections[frame.map];
+  }
+  for (const frames of sources.slice()) if (frames[0].fill) {
+    sources.push(frames.map(f => ({ ...f, offset: f.fill, underlay: true })));
+  }
   const loaded = new Map(), pending = new Map();
   let needed = new Set();
   function load(frame) {
@@ -133,16 +173,17 @@ async function makeBackdrop(T, scene, look, texture) {
     const pairs = [];
     needed = new Set();
     if (distance !== null) for (const frames of sources) {
+      const sample = Math.min(frames.at(-1).s, Math.max(frames[0].s, distance + (frames[0].offset || 0)));
       let a = 0, b = frames.length - 1;
       while (a + 1 < b) {
         const mid = (a + b) >> 1;
-        if (frames[mid].s <= distance) a = mid;
+        if (frames[mid].s <= sample) a = mid;
         else b = mid;
       }
-      const u = Math.min(1, Math.max(0, (distance - frames[a].s) / Math.max(1e-5, frames[b].s - frames[a].s)));
+      const u = Math.min(1, Math.max(0, (sample - frames[a].s) / Math.max(1e-5, frames[b].s - frames[a].s)));
       // Suppress a view far outside the portion supported by image matches.
       const gap = Math.min(Math.abs(distance - frames[a].s), Math.abs(distance - frames[b].s));
-      const alpha = 0.95 * Math.max(0, Math.min(1, (20 - gap) / 10));
+      const alpha = (frames[0].underlay ? 0.73 : 0.97) * Math.max(0, Math.min(1, (20 - gap) / 10));
       pairs.push([frames[a], frames[b], u, alpha]);
       for (let k = Math.max(0, a - 1); k <= Math.min(frames.length - 1, b + 2); k++) needed.add(frames[k]);
     }
@@ -161,12 +202,12 @@ async function makeBackdrop(T, scene, look, texture) {
         const w = next && prev && prev !== next ? alpha * u : 0;
         if (prev) {
           prev.visible = true;
-          prev.renderOrder = -40;
+          prev.renderOrder = a.underlay ? -50 : -40;
           prev.material.opacity = (alpha - w) / (1 - w);
         }
         if (next && next !== prev) {
           next.visible = true;
-          next.renderOrder = -39;
+          next.renderOrder = a.underlay ? -49 : -39;
           next.material.opacity = prev ? w : alpha;
         }
       }
@@ -230,6 +271,38 @@ function roadUser(T, sheets, pixels) {
   return root;
 }
 
+// A closed surface obtained from multiple silhouettes of a stopped road user.
+// Each vertex carries a measured colour or a subdued fill for an unseen area.
+function visualHull(T, track) {
+  const [cols, rows] = track.dims, n = cols * rows;
+  const bytes = Uint8Array.from(atob(track.buffer), c => c.charCodeAt(0));
+  if (bytes.length !== 9 * n) throw new Error("Malformed vehicle surface");
+  const data = new DataView(bytes.buffer);
+  const xyz = new Float32Array(3 * n), rgb = new Float32Array(3 * n), faces = [];
+  const linear = Float32Array.from({ length: 256 }, (_, i) =>
+    i < 11 ? i / (255 * 12.92) : ((i / 255 + 0.055) / 1.055) ** 2.4);
+  for (let k = 0; k < n; k++) {
+    for (let a = 0; a < 3; a++) {
+      xyz[3*k+a] = data.getInt16(9*k + a*2, true) / 1000;
+      rgb[3*k+a] = linear[bytes[9*k+6+a]];
+    }
+    if (k + cols < n) {
+      const j = (k + 1) % cols === 0 ? k - cols + 1 : k + 1;
+      faces.push(k, j, k+cols, j, j+cols, k+cols);
+    }
+  }
+  const geometry = new T.BufferGeometry();
+  geometry.setAttribute("position", new T.BufferAttribute(xyz, 3));
+  geometry.setAttribute("color", new T.BufferAttribute(rgb, 3));
+  geometry.setIndex(faces);
+  geometry.computeVertexNormals();
+  const root = new T.Group();
+  const material = new T.MeshBasicMaterial({ vertexColors: true, toneMapped: false, side: T.DoubleSide });
+  root.add(new T.Mesh(geometry, material));
+  contact(T, root, track.size[0], track.size[2], 0);
+  return root;
+}
+
 async function boxTruck(T, track, texture) {
   const { width: w, height: h, sill, boxLength: len, rearAxle } = track;
   const [rear, side] = await Promise.all(["rear","side"].map(x => texture("traffic/" + x + ".png")));
@@ -254,6 +327,7 @@ async function boxTruck(T, track, texture) {
   block(0, mid, len / 2, w, h - sill, len, paint);
   face(rear, w, 0, mid, -0.005, Math.PI);
   face(side, len, w / 2 + 0.005, mid, len / 2, Math.PI / 2);
+  face(side, len, -w / 2 - 0.005, mid, len / 2, -Math.PI / 2);
   block(0, h + 0.01, len / 2, w, 0.02, len, bright);
   for (let z = 0.17; z < len; z += 0.64) block(0, h + 0.022, z, w - 0.08, 0.006, 0.022, paint);
   block(0, sill - 0.09, len / 2 + 0.5, 1.65, 0.25, len + 1.2, dark);

@@ -1,6 +1,6 @@
 # A six-camera HW4 replay
 
-The first target is a 15-second chase view of a left turn on a wet road. It uses only a synchronized dashcam export, its embedded telemetry and locally downloaded software and model weights. All input footage and generated assets stay on disk.
+Start with a [15-second left turn](#reproduce-the-turn) or [rebuild the full drive](#rebuild-the-full-drive). Both use the synchronized dashcam export, its embedded telemetry and locally downloaded software and model weights. All input footage and generated assets stay on disk.
 
 The output includes a static 3D Gaussian scene, an estimated road surface, the camera car, and tracked vehicles. The blue strip shows the path the car actually drove. The fitted geometry is approximate. Use it for offline replay only.
 
@@ -39,7 +39,7 @@ otrv calibrate turn --threads 8
 ```sh
 otrv recon turn --skip-sfm --steps 6000 --max-splats 480000 --sky ignore --checkpoint-steps 500
 otrv surface turn
-otrv backdrop turn
+otrv backdrop turn --wide
 otrv traffic turn --truck examples/hw4-turn.json
 otrv bench turn
 otrv view turn
@@ -57,9 +57,42 @@ The bundle includes the six source previews and vehicle telemetry. It serves onl
 
 For straight sections where the camera mounts are hard to estimate, use `otrv calibrate another-run --fixed-rig work/turn/calibration.json`. This keeps the original mounts and lens distortion fixed and scales the focal length and principal point to the working resolution. Reuse a calibration only for the same camera setup.
 
+## Rebuild the full drive
+
+The sample has **10,655 recorded frames per camera** at 36 fps. That is 4 minutes 55.97 seconds of playback. Its seven sequence gaps omit 140 exposures per camera. Playback cuts directly to the next recorded frame and marks the gaps in amber. The 14 sections overlap for reconstruction. Each exposure appears exactly once in the finished video.
+
+Follow steps 1 and 2 above and run only the `import-hw4` command from step 3. Use a clean build directory with ample free storage for images, six camera streams, trained scenes, checkpoints and render caches. Keep the environment activated. From the repository root, these commands print the recipe, execute it and optionally create a front-camera comparison.
+
+```sh
+python examples/rebuild_hw4.py
+python examples/rebuild_hw4.py --run --threads 8 --device mps --out "work/HW4 Drive"
+otrv compare --data data/hw4 --video "work/HW4 Drive/scene/Drive.mp4" --out work/comparison.mp4
+```
+
+The recipe trains one section at a time. Brush needs a supported GPU and the WebGL renderer needs Chromium. The first backdrop run downloads depth weights. Allow several hours for a full rebuild. The output is an estimate and GPU training can vary between runs. The script checks the sample frame sequence and records completed commands in `work/.hw4-progress.json`. Resume with the same arguments. Preserve interrupted files before repeating a partially completed preparation or segmentation step. Do not mix runs from different recordings.
+
+Once all sections are built, you can rerun just the assembly step with a new destination. The input folder must contain one H.264 MP4 per section, named for its run and cut to its visible frame range. The assembler checks names, frame counts, timestamps and each local clock against the full recording. It remuxes the chase video without recompression and adds named MP4 chapters. It verifies preview cache entries against the bytes of each input and output video.
+
+```sh
+otrv drive --plan examples/hw4-drive.json --data data/hw4 --movies work/rendered --feeds work/feeds --out "work/Another Drive"
+```
+
+**Watch it** by double-clicking `Open Drive.command` on macOS, or run `python3 replay.py` from the generated folder. Select a thumbnail to compare a camera with the chase view. Use the arrow keys to step through frames and the chapter picker to jump between sections. **Explore 3D** opens the local scene paused at the selected time. The standalone `scene/Drive.mp4` also plays without a server.
+
+### What is specific to this recording
+
+- [The chapter plan](../examples/hw4-drive.json) contains the original clip names, local offsets and visible frame ranges. Each range includes its first frame and excludes its last.
+- The turn estimates the camera rig. Later sections reuse it. `otrv crossing` takes the approach and departure on either side of the stop, and `--restore` reinserts the recorded stop after training. The repeated pose is used only while speed and heading stay stationary. Other traffic and source video continue.
+- [Passing annotations](../examples/hw4-passing.json) keep track of the same truck across camera changes. [Queue annotations](../examples/hw4-queue.json) provide approximate sizes and locations for three vehicles. The `--queue` option builds surfaces from silhouettes and camera colours. The other automatic tracks use cut-out photographs.
+- [Signal observations](../examples/hw4-lights.json) identify three signal heads at the long stop. `otrv signals` triangulates their positions, corrects the depth of the support beam and uses hand-labelled light changes. The times apply to this recording alone. Run this command after `traffic` and `backdrop`.
+
+The road edges and vertical objects can stretch or flicker. Occluded objects and side views have less coverage. A chapter transition may shift the apparent location of objects. Use the synchronized camera previews to check what the recording shows.
+
 ## Optional detail and longer stops
 
 `otrv backdrop` uses the quality extra and [Depth Anything V2 Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf). It fits relative depths to the calibrated landmarks, projects masked camera textures onto distant surfaces and fades out uncertain areas. It leaves out moving objects and sky. Fast changes in viewpoint can still cause texture shimmer. Open the viewer with `?detail=0` to compare against the splat alone behind the road and traffic. Use `--stride 2` or `--front-only` for a smaller bundle. Each depth estimate is made independently and the splat count stays unchanged.
+
+`--wide` reprojects masked pixels from nearby earlier and later camera positions to fill gaps at the sides of the front view. It follows the local road grade. This is an offline operation that can use future frames.
 
 `--single-pass` captures the final WebGL frame as a lossless PNG before encoding. Leave it off for separate layers or generative enhancement. Frame caches distinguish the two capture modes.
 

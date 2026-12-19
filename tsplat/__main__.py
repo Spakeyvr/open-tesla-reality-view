@@ -361,6 +361,13 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--weights", type=Path, required=True, help="local segmentation weights")
     a.add_argument("--device", help="segmentation device, for example mps")
 
+    a = cmd("crossing", "prepare a shared background across a verified stop or restore its playback", data=True)
+    a.add_argument("approach", help="prepared approach ending at rest")
+    a.add_argument("departure", help="prepared departure starting at rest")
+    a.add_argument("--held", required=True, help="aligned playback run created with hold")
+    a.add_argument("--name", required=True, help="new run for training or playback")
+    a.add_argument("--restore", help="reinsert recorded stop in this trained crossing run for playback")
+
     a = cmd("surface", "fuse visible lane markings and pavement into a 3D road mesh")
     a.add_argument("name", help="segmented and calibrated run")
     a.add_argument("--ppm", type=int, default=48, help="texture pixels per metre")
@@ -370,11 +377,18 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("name", help="segmented and calibrated run")
     a.add_argument("--stride", type=int, default=1, help="sample every N prepared exposures")
     a.add_argument("--front-only", action="store_true", help="leave out the two pillar cameras")
+    a.add_argument("--wide", action="store_true", help="use additional calibrated views to fill camera seams")
 
     a = cmd("traffic", "fit moving vehicles to the calibrated images")
     a.add_argument("name", help="segmented and calibrated run")
     a.add_argument("--truck", type=Path, help="fit an annotated box truck using the reference JSON")
+    a.add_argument("--queue", type=Path, help="reconstruct annotated traffic from multiple silhouettes")
+    a.add_argument("--passing", type=Path, help="continue a previously measured truck across camera changes")
     a.add_argument("--truck-only", action="store_true", help="omit the other estimated traffic tracks")
+
+    a = cmd("signals", "fit changing traffic lights from annotated camera exposures", data=True)
+    a.add_argument("name", help="calibrated playback run with an existing traffic pass")
+    a.add_argument("--panels", type=Path, required=True, help="signal centre, crop and change annotations")
 
     a = cmd(
         "recon",
@@ -530,8 +544,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("name", help="reconstructed run")
     a.add_argument("--out", type=Path, required=True, help="new directory outside the source tree")
 
+    a = cmd("drive", "assemble an offline player with all six cameras and reconstructed sections", data=True)
+    a.add_argument("--plan", type=Path, required=True, help="JSON file describing the cuts on the recording clock")
+    a.add_argument("--movies", type=Path, required=True, help="folder with a rendered MP4 per section")
+    a.add_argument("--feeds", type=Path, default=WORK / "feeds", help="local camera preview cache")
+    a.add_argument("--out", type=Path, required=True, help="new player folder")
+
     a = cmd("compare", "pair a chase export with the corresponding front camera frames", data=True)
-    a.add_argument("name", help="synchronized run")
+    a.add_argument("name", nargs="?", help="synchronized run (omit for a complete drive)")
     a.add_argument("--video", type=Path, required=True, help="chase MP4 at source frame rate")
     a.add_argument("--start", type=float, default=0, help="same start as the chase render, in seconds")
     a.add_argument("--out", type=Path, required=True, help="new MP4")
@@ -973,6 +993,17 @@ def dispatch(args) -> None:
         child = subprocess.run(cmd)
         if child.returncode:
             raise SystemExit(130 if child.returncode == -2 else child.returncode)
+    elif c == "crossing":
+        from . import crossing
+
+        inputs = [need_prep(name) for name in (args.approach, args.departure, args.held)]
+        dest = WORK / args.name
+        if args.restore:
+            trained = need_recon(args.restore, "viewer/path.json", "viewer/scene.ply", "sparse/0")
+            crossing.restore(*inputs, trained, dest, Path(args.data).expanduser())
+            install_viewer(dest / "viewer")
+        else:
+            crossing.prepare(*inputs, dest)
     elif c == "hold":
         from . import drive
 
@@ -984,7 +1015,7 @@ def dispatch(args) -> None:
         from . import backdrop
 
         work = need_prep(args.name)
-        backdrop.build(work, args.stride, front_only=args.front_only)
+        backdrop.build(work, args.stride, front_only=args.front_only, wide=args.wide)
         install_viewer(work / "viewer")
     elif c == "traffic":
         from . import boxtruck
@@ -995,12 +1026,30 @@ def dispatch(args) -> None:
             raise SystemExit("segment and calibrate the run first")
         if args.truck_only and not args.truck:
             raise SystemExit("--truck-only requires --truck")
+        if args.truck and args.passing:
+            raise SystemExit("choose --truck or --passing for this run")
+        if args.truck_only and args.queue:
+            raise SystemExit("--truck-only cannot be combined with --queue")
         if args.truck:
             boxtruck.build(work, args.truck)
         if not args.truck_only:
             from . import actors
 
             actors.fit(work, keep_truck=bool(args.truck))
+            if args.queue:
+                from . import hull
+
+                hull.build(work, args.queue)
+            if args.passing:
+                from . import passing
+
+                passing.build(work, args.passing)
+        install_viewer(work / "viewer")
+    elif c == "signals":
+        from . import signals
+
+        work = need_prep(args.name)
+        signals.build(work, Path(args.data).expanduser(), args.panels)
         install_viewer(work / "viewer")
     elif c == "surface":
         from . import road
@@ -1044,14 +1093,21 @@ def dispatch(args) -> None:
     elif c == "compare":
         from . import compare
 
-        work = need_recon(args.name, "hw4-clock.json")
-        compare.compare(work, Path(args.data).expanduser(), args.video, args.start, args.out)
+        data = Path(args.data).expanduser()
+        work = need_recon(args.name, "hw4-clock.json") if args.name else data
+        if not (work / "hw4-clock.json").is_file():
+            raise SystemExit("use --data with a synchronized HW4 import")
+        compare.compare(work, data, args.video, args.start, args.out)
     elif c == "bundle":
         from . import bundle
 
         vd = need_recon(args.name, "viewer/scene.ply", "viewer/path.json") / "viewer"
         install_viewer(vd)
         bundle.build(vd, args.out, VIEWER_FILES)
+    elif c == "drive":
+        from . import playback
+
+        playback.build(WORK, args.plan, Path(args.data).expanduser(), args.movies, args.feeds, args.out)
     elif c == "view":
         cmd_view(args)
     elif c == "render":

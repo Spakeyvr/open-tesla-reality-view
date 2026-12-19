@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -37,7 +38,20 @@ def panel(frame):
     return cv2.resize(frame[y : y + crop_h, x : x + crop_w], PANEL, interpolation=cv2.INTER_AREA)[:, :, ::-1]
 
 
-def layout(hz, seconds):
+def timecode(t):
+    mins, hundredths = divmod(round(t * 100), 6000)
+    return f"{mins:d}:{hundredths / 100:05.2f}"
+
+
+def discontinuities(rows):
+    return [
+        (i, b["seq"] - a["seq"] - 1)
+        for i, (a, b) in enumerate(zip(rows, rows[1:], strict=False), 1)
+        if b["seq"] != a["seq"] + 1
+    ]
+
+
+def layout(hz, seconds, gaps=()):
     outer = Image.new("RGB", SIZE, "#101318")
     ink = ImageDraw.Draw(outer)
     title, small, speed, counter = font(46, bold=True), font(30), font(57, bold=True), font(32, mono=True)
@@ -46,14 +60,24 @@ def layout(hz, seconds):
         ink.text((x + PANEL[0] - 15, 60), source, fill="#abb4c1", font=small, anchor="rm")
     ink.rounded_rectangle((350, 1001, 1990, 1009), 4, fill="#36404c")
     ink.text((165, 1007), "km/h", fill="#bcc7d4", font=small, anchor="lm")
+    ticks = [(at / hz, count, 350 + round(1640 * at / (hz * seconds))) for at, count in gaps]
 
     def draw(a, b, t, metres_per_s):
         result = outer.copy()
         ink = ImageDraw.Draw(result)
         ink.text((142, 1004), str(round(metres_per_s * 3.6)), fill="white", font=speed, anchor="rm")
-        ink.text((2518, 1006), f"{t:05.2f}  /  {seconds:05.2f} s", fill="#d8e0ec", font=counter, anchor="rm")
+        label = f"{timecode(t)}  /  {timecode(seconds)}" if seconds >= 60 else f"{t:05.2f}  /  {seconds:05.2f} s"
+        ink.text((2518, 1006), label, fill="#d8e0ec", font=counter, anchor="rm")
         x = 350 + round(1640 * t / seconds)
         ink.rounded_rectangle((350, 1001, x, 1009), 4, fill="#5093ff")
+        gap = None
+        for at, count, offset in ticks:
+            ink.rectangle((offset - 1, 990, offset + 1, 1020), fill="#ffc16b")
+            if at <= t < at + 1.35:
+                gap = count
+        if gap:
+            ink.rectangle((2070, 15, 2540, 95), fill="#101318")
+            ink.text((2525, 60), f"Recording gap   +{gap / hz:.2f} s", font=small, anchor="rm", fill="#ffc16b")
         ink.ellipse((x - 9, 996, x + 9, 1014), fill="#d3e6ff")
         rgb = np.array(result)
         rgb[118 : 118 + PANEL[1], 20 : 20 + PANEL[0]] = panel(a)
@@ -82,7 +106,7 @@ def compare(work: Path, data: Path, video: Path, start: float, out: Path):
     count = int(chase.get(cv2.CAP_PROP_FRAME_COUNT))
     if not 0 < count <= len(times):
         raise SystemExit("the rendered video does not fit the requested window")
-    draw = layout(hz, count / hz)
+    draw = layout(hz, count / hz, discontinuities(times[:count]))
 
     def frames():
         clip = None
@@ -106,11 +130,19 @@ def compare(work: Path, data: Path, video: Path, start: float, out: Path):
                 ok2, b = chase.read()
                 if not ok1 or not ok2:
                     raise SystemExit(f"failed to decode frame {i}")
+                if i and i % round(10 * hz) == 0:
+                    print(f"Compared {i}/{count} frames", flush=True)
                 yield draw(a, b, i / hz, r["speed"])
         finally:
             if src is not None:
                 src.release()
             chase.release()
 
-    total = render.encode(frames(), out, hz, SIZE)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".compare-") as tmp:
+        target = Path(tmp) / out.name
+        total = render.encode(frames(), target, hz, SIZE)
+        if total != count:
+            raise SystemExit(f"comparison ended after {total} of {count} frames")
+        target.rename(out)
     print(f"Compared {total} aligned frames, source sequences {times[0]['seq']}–{times[total - 1]['seq']} → {out}")

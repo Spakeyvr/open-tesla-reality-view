@@ -1,0 +1,42 @@
+{
+  "description": "Manual signal centres in calibrated 960-pixel front views. Changes use the first recorded frame with that appearance. Texture crops use full-resolution front camera pixels.",
+  "imageSize": [960, 622],
+  "sourceSize": [2896, 1876],
+  "anchor": 103,
+  "samples": 355,
+  "overhang": [0, 10.8],
+  "centres": [
+    [20, 384, 272, 448, 270, 480, 270],
+    [34, 361, 263, 440, 260, 480, 260],
+    [42, 345, 249, 435, 248, 481, 248],
+    [50, 326, 247, 427, 242, 478, 242],
+    [59, 309, 239, 421, 234, 478, 234],
+    [68, 297, 235, 417, 230, 478, 230],
+    [103, 290, 234, 416.5, 229.5, 481, 229],
+    [276, 213, 198, 391, 190, 484, 190],
+    [280, 175, 182, 378, 174, 484, 174]
+  ],
+  "panels": [
+    {
+      "label": "Left arrow",
+      "box": [859, 672, 890, 741],
+      "changes": [
+        {"at": 0, "source": 1090},
+        {"at": 376, "source": 376, "box": [902, 682, 931, 746]},
+        {"at": 377, "source": 753},
+        {"at": 814, "source": 894},
+        {"at": 973, "source": 1090}
+      ]
+    },
+    {
+      "label": "Left through lane",
+      "box": [1241, 657, 1273, 726],
+      "changes": [{"at": 0, "source": 1090}, {"at": 1313, "source": 1408}]
+    },
+    {
+      "label": "Right through lane",
+      "box": [1436, 656, 1468, 725],
+      "changes": [{"at": 0, "source": 1090}, {"at": 1313, "source": 1408}]
+    }
+  ]
+}

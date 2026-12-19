@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.server
 import re
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -80,6 +81,13 @@ class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 64  # Simultaneous video seeks and camera texture prefetches.
     daemon_threads = True  # a stalled <video> connection must not block shutdown
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        # Seeking in a video cancels earlier byte ranges. Closing a tab may
+        # cancel every preview at once. Report genuine server errors normally.
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def make_server(directory: str | Path, port: int, host: str = "127.0.0.1") -> Server:

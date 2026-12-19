@@ -45,6 +45,40 @@ The server binds to this computer only. The viewer needs a WebGL 2 browser and P
 """
 
 
+def copy_scene(src: Path, scene: Path, names: tuple[str, ...]) -> None:
+    scene.mkdir(parents=True)
+    for name in (
+        *names,
+        "scene.ply",
+        "path.json",
+        "telemetry.json",
+        "collision.json",
+        "road.json",
+        "traffic.json",
+        "backdrop.json",
+    ):
+        if (src / name).is_file():
+            shutil.copyfile(src / name, scene / name)
+    for name in ("vendor", "cams", "road", "traffic", "backdrop"):
+        if (src / name).is_dir():
+            shutil.copytree(src / name, scene / name, ignore=shutil.ignore_patterns(".*"))
+    # Always use the built-in car. Private user-installed models and music do not belong in an export.
+    features = json.loads((src / "features.json").read_text())
+    features.update({"model": False, "sounds": []})
+    (scene / "features.json").write_text(json.dumps(features))
+
+
+def launcher(stage: Path, name: str, guide: str) -> None:
+    (stage / "replay.py").write_text(Path(serve.__file__).read_text() + ENTRY)
+    mac = stage / f"Open {name}.command"
+    mac.write_text(LAUNCH)
+    mac.chmod(0o755)
+    (stage / "README.md").write_text(guide)
+    license_file = Path(__file__).resolve().parent.parent / "LICENSE"
+    if license_file.is_file():
+        shutil.copyfile(license_file, stage / "LICENSE")
+
+
 def build(src: Path, dest: Path, names: tuple[str, ...]) -> None:
     dest = dest.expanduser().absolute()
     if dest.exists():
@@ -52,34 +86,7 @@ def build(src: Path, dest: Path, names: tuple[str, ...]) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".replay-") as tmp:
         stage = Path(tmp) / "bundle"
-        scene = stage / "scene"
-        scene.mkdir(parents=True)
-        for name in (
-            *names,
-            "scene.ply",
-            "path.json",
-            "telemetry.json",
-            "collision.json",
-            "road.json",
-            "traffic.json",
-            "backdrop.json",
-        ):
-            if (src / name).is_file():
-                shutil.copyfile(src / name, scene / name)
-        for name in ("vendor", "cams", "road", "traffic", "backdrop"):
-            if (src / name).is_dir():
-                shutil.copytree(src / name, scene / name, ignore=shutil.ignore_patterns(".*"))
-        # Always use the built-in car. Private user-installed models and music do not belong in an export.
-        features = json.loads((src / "features.json").read_text())
-        features.update({"model": False, "sounds": []})
-        (scene / "features.json").write_text(json.dumps(features))
-        (stage / "replay.py").write_text(Path(serve.__file__).read_text() + ENTRY)
-        mac = stage / "Open Replay.command"
-        mac.write_text(LAUNCH)
-        mac.chmod(0o755)
-        (stage / "README.md").write_text(GUIDE)
-        license_file = Path(__file__).resolve().parent.parent / "LICENSE"
-        if license_file.is_file():
-            shutil.copyfile(license_file, stage / "LICENSE")
+        copy_scene(src, stage / "scene", names)
+        launcher(stage, "Replay", GUIDE)
         stage.rename(dest)
     print(f"Local viewer saved to {dest}. Keep the video and telemetry private.")

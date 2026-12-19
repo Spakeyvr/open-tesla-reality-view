@@ -75,6 +75,9 @@ packages = ["tsplat"]
 "viewer/car.js" = "tsplat/viewer/car.js"
 "viewer/look.js" = "tsplat/viewer/look.js"
 "viewer/replay.js" = "tsplat/viewer/replay.js"
+"viewer/drive.html" = "tsplat/viewer/drive.html"
+"viewer/drive.css" = "tsplat/viewer/drive.css"
+"viewer/drive.js" = "tsplat/viewer/drive.js"
 "viewer/vendor" = "tsplat/viewer/vendor"
 
 [build-system]

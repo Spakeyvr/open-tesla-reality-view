@@ -1,0 +1,146 @@
+{
+  "credit": "Footage by cfahlgren1, CC BY 4.0. Synchronized, re-encoded and reconstructed for offline playback. See SOURCE.md for the source and changes.",
+  "source": "# Recording and build\n\nThe synchronized HW4 recording is derived from [the five-minute Tesla FSD drive by cfahlgren1](https://huggingface.co/datasets/cfahlgren1/tesla-fsd-drive-5min), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).\n\nThe supplied archive contains edited video, including a reconstructed region in the rear view. That region is masked for scene reconstruction. Camera previews are scaled copies of the supplied video. Seven gaps in the original sequence remain visible on the timeline.\n\nThe [HW4 replay branch](https://github.com/Spakeyvr/open-tesla-reality-view/tree/hw4-replay) estimates the camera rig, path and geometry. The replay uses Gaussian splats, road textures, Depth Anything V2 Small, masked traffic photographs, a photo-textured truck, estimated surfaces for three stopped vehicles, and a synthetic camera car. Several nearby vehicles have manually annotated positions and approximate dimensions. The blue path follows recorded movement.\n\nThis is an offline visualization. Hidden surfaces, traffic placement, velocities and distances can be inaccurate. Use the original camera previews to check what was visible. The replay has no live driving function.\n",
+  "chapters": [
+    {
+      "name": "detail",
+      "clip": "2000-01-01_12-00-00",
+      "start": 0.0,
+      "n": 720,
+      "globalIndex": 0,
+      "showFrom": 0,
+      "showUntil": 630,
+      "title": "Left turn"
+    },
+    {
+      "name": "road01b",
+      "clip": "2000-01-01_12-00-00",
+      "start": 15.0,
+      "n": 738,
+      "globalIndex": 540,
+      "showFrom": 630,
+      "showUntil": 1215,
+      "title": "Lane change"
+    },
+    {
+      "name": "signal",
+      "clip": "2000-01-01_12-00-00",
+      "start": 32.0,
+      "n": 2125,
+      "globalIndex": 1152,
+      "showFrom": 1215,
+      "showUntil": 3223,
+      "title": "Traffic light"
+    },
+    {
+      "name": "road02b",
+      "clip": "2000-01-01_12-01-00",
+      "start": 29.0,
+      "n": 630,
+      "globalIndex": 3169,
+      "showFrom": 3223,
+      "showUntil": 3745,
+      "title": "Truck passes"
+    },
+    {
+      "name": "road02c",
+      "clip": "2000-01-01_12-01-00",
+      "start": 43.5,
+      "n": 573,
+      "globalIndex": 3691,
+      "showFrom": 3745,
+      "showUntil": 4264,
+      "title": "Left bend"
+    },
+    {
+      "name": "road03a",
+      "clip": "2000-01-01_12-02-00",
+      "start": 0.0,
+      "n": 756,
+      "globalIndex": 4264,
+      "showFrom": 4264,
+      "showUntil": 4966,
+      "title": "Divided highway"
+    },
+    {
+      "name": "road03b",
+      "clip": "2000-01-01_12-02-00",
+      "start": 18.0,
+      "n": 810,
+      "globalIndex": 4912,
+      "showFrom": 4966,
+      "showUntil": 5668,
+      "title": "Passing lane"
+    },
+    {
+      "name": "road03c",
+      "clip": "2000-01-01_12-02-00",
+      "start": 37.5,
+      "n": 775,
+      "globalIndex": 5614,
+      "showFrom": 5668,
+      "showUntil": 6389,
+      "title": "Along the median"
+    },
+    {
+      "name": "road04a",
+      "clip": "2000-01-01_12-03-00",
+      "start": 0.0,
+      "n": 756,
+      "globalIndex": 6389,
+      "showFrom": 6389,
+      "showUntil": 7091,
+      "title": "Bridge approach"
+    },
+    {
+      "name": "road04b",
+      "clip": "2000-01-01_12-03-00",
+      "start": 18.0,
+      "n": 810,
+      "globalIndex": 7037,
+      "showFrom": 7091,
+      "showUntil": 7793,
+      "title": "Bridge crossing"
+    },
+    {
+      "name": "road04c",
+      "clip": "2000-01-01_12-03-00",
+      "start": 37.5,
+      "n": 779,
+      "globalIndex": 7739,
+      "showFrom": 7793,
+      "showUntil": 8518,
+      "title": "Down the ramp"
+    },
+    {
+      "name": "road05a",
+      "clip": "2000-01-01_12-04-00",
+      "start": 0.0,
+      "n": 756,
+      "globalIndex": 8518,
+      "showFrom": 8518,
+      "showUntil": 9220,
+      "title": "Speed limit drops"
+    },
+    {
+      "name": "road05b",
+      "clip": "2000-01-01_12-04-00",
+      "start": 18.0,
+      "n": 810,
+      "globalIndex": 9166,
+      "showFrom": 9220,
+      "showUntil": 9922,
+      "title": "Signal ahead"
+    },
+    {
+      "name": "road05c",
+      "clip": "2000-01-01_12-04-00",
+      "start": 37.5,
+      "n": 787,
+      "globalIndex": 9868,
+      "showFrom": 9922,
+      "showUntil": 10655,
+      "title": "Final stretch"
+    }
+  ]
+}

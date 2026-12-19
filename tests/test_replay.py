@@ -181,3 +181,15 @@ def test_comparison_uses_rgb_and_equal_panel_sizes():
     assert tuple(frame.shape[:2]) == compare.SIZE[::-1]
     np.testing.assert_array_equal(frame[500, 1000], [255, 0, 0])
     np.testing.assert_array_equal(frame[500, 2000], [255, 0, 0])
+
+
+def test_comparison_marks_the_first_recorded_sample_after_a_gap():
+    assert compare.timecode(59.999) == "1:00.00"
+    assert compare.timecode(10655 / 36) == "4:55.97"
+    assert compare.discontinuities([{"seq": x} for x in [9, 10, 12, 13, 30]]) == [(2, 1), (4, 16)]
+    pytest.importorskip("cv2")
+    sample = np.zeros((50, 90, 3), np.uint8)
+    draw = compare.layout(36, 120, [(2160, 31)])
+    a, b = [draw(sample, sample, t, 3) for t in (59.5, 60)]
+    np.testing.assert_array_equal(a[995, 1170], [255, 193, 107])
+    assert not np.array_equal(a[:100, 2100:], b[:100, 2100:])

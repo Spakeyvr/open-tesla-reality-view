@@ -317,18 +317,20 @@ def fit(work: Path, keep_truck: bool = True):
     atlas = Atlas(viewer)
     all_tracks = []
     breaks = set()
-    if meta.get("holdFrom"):
+    poses = meta.get("poseIndices")
+    if meta.get("holdFrom") or poses:
         from .hw4 import CLOCK
 
         source = json.loads((work / CLOCK).read_text())
-        seq = np.array([r["seq"] for r in source["frames"][:: source["step"]]])
+        samples = source.get("sampleIndices", range(0, len(source["frames"]), source["step"]))
+        seq = np.array([source["frames"][i]["seq"] for i in samples])
         # Do not estimate vehicle movement across a pause in the recording.
-        breaks = set(np.flatnonzero(np.diff(seq) > source["step"]) + 1)
+        breaks = set(np.flatnonzero(np.diff(seq) > np.diff(samples)) + 1)
     for cam in meta["cams"]:
         dets = json.loads((work / f"instances/{cam}/detections.json").read_text())
         batches = []
         for idx in range(len(road.t)):
-            pose = min(idx, meta.get("holdFrom", len(road.t)) - 1)
+            pose = poses[idx] if poses else min(idx, meta.get("holdFrom", len(road.t)) - 1)
             im = model.find_image_with_name(f"{cam}/{pose:05d}.jpg")
             lead = None
             if idx in leader and cam == "front":

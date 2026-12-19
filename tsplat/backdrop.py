@@ -132,7 +132,7 @@ def select_indices(positions, mpu, stride):
             last = s[i]
 
 
-def build(work: Path, stride: int = 1, *, front_only: bool = False):
+def build(work: Path, stride: int = 1, *, front_only: bool = False, wide: bool = False):
     if not 1 <= stride <= 12:
         raise SystemExit("use a stride from 1 to 12")
     dense = work / "dense_base"
@@ -163,6 +163,10 @@ def build(work: Path, stride: int = 1, *, front_only: bool = False):
                 metadata[cam] = frames
         if not metadata:
             raise SystemExit("no views with enough depth support")
+        if wide:
+            from . import horizon
+
+            horizon.extend(dense, folder, metadata, path)
         manifest = folder / "backdrop.json"
         manifest.write_text(json.dumps(metadata, allow_nan=False, separators=(",", ":")))
         dest = viewer / "backdrop"

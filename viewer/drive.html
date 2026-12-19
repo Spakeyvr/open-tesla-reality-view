@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Drive replay · HW4</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="drive.css">
+  <script defer src="drive.js"></script>
+</head>
+<body>
+  <svg class="defs" aria-hidden="true">
+    <symbol id="svg-road" viewBox="0 0 24 24"><path d="M3 20 7 4m14 16L17 4M12 5v2m0 4v2m0 4v3"/></symbol>
+    <symbol id="svg-up" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+    <symbol id="svg-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/></symbol>
+    <symbol id="svg-prev" viewBox="0 0 24 24"><path d="M5 5v14"/><path class="filled" d="M19 5 8 12l11 7z"/></symbol>
+    <symbol id="svg-next" viewBox="0 0 24 24"><path d="M19 5v14"/><path class="filled" d="M5 5l11 7-11 7z"/></symbol>
+    <symbol id="svg-play" viewBox="0 0 24 24"><path class="filled" d="M6 3.8 20 12 6 20.2z"/></symbol>
+    <symbol id="svg-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+    <symbol id="svg-expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+    <symbol id="svg-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="svg-angle" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  </svg>
+  <main id="deck">
+    <header>
+      <div class="brand"><svg><use href="#svg-road"/></svg><h1>Drive replay</h1><span>HW4</span></div>
+      <nav aria-label="Viewing mode">
+        <button data-mode="replay" aria-pressed="true">Replay</button>
+        <button data-mode="split" aria-pressed="false">Compare</button>
+        <button data-mode="camera" aria-pressed="false">Camera</button>
+      </nav>
+      <div class="actions">
+        <button id="info" class="icon" aria-label="About this drive" title="About this drive"><svg><use href="#svg-info"/></svg></button>
+        <a id="open3d" hidden target="_blank" rel="noopener" title="Open the interactive scene at this frame">Explore 3D<svg><use href="#svg-up"/></svg></a>
+      </div>
+    </header>
+    <section class="layout" aria-label="Recording and reconstruction">
+      <div class="stage" data-mode="replay" id="stage">
+        <div class="pane" id="sourcePane">
+          <canvas id="source"></canvas>
+          <span class="caption" id="sourceName">Front</span>
+        </div>
+        <div class="pane" id="replayPane">
+          <video id="master" poster="first.jpg" preload="auto" muted playsinline></video>
+          <span class="caption">3D replay</span>
+        </div>
+        <div class="readout"><button id="units" title="Change speed unit"><strong id="speed">0</strong><small id="unit">km/h</small></button></div>
+        <div id="jump" role="status" hidden></div>
+        <button id="start" aria-label="Start replay"><svg><use href="#svg-play"/></svg></button>
+        <div id="error" role="alert" hidden></div>
+      </div>
+      <aside id="feeds" aria-label="Choose a camera for comparison"></aside>
+    </section>
+    <div id="transport">
+      <div class="plot">
+        <svg id="chart" viewBox="0 0 1200 40" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="tint" x1="0" y1="0" x2="0" y2="1">
+              <stop stop-color="#65adff" stop-opacity=".42"/>
+              <stop offset="1" stop-color="#65adff" stop-opacity=".02"/>
+            </linearGradient>
+            <clipPath id="progress"><rect width="0" height="40"/></clipPath>
+          </defs>
+          <path id="area" fill="#222c35"/>
+          <path id="line" stroke="#718494" stroke-width="1.25" fill="none" vector-effect="non-scaling-stroke"/>
+          <g clip-path="url(#progress)">
+            <path fill="url(#tint)" id="playedArea"/>
+            <path id="playedLine" stroke="#80baff" stroke-width="1.6" fill="none" vector-effect="non-scaling-stroke"/>
+          </g>
+        </svg>
+        <div id="marks" aria-hidden="true"></div><div id="cursor"></div>
+        <output id="hover" hidden></output>
+        <input id="scrub" aria-label="Seek by frame" type="range" min="0" value="0" step="1">
+      </div>
+      <div class="controls">
+        <div class="left">
+          <span class="clock"><b id="elapsed">0:00.00</b><span>/</span><span id="duration"></span></span>
+          <label class="picker"><select id="chapter" aria-label="Jump to a chapter"></select><svg><use href="#svg-angle"/></svg></label>
+        </div>
+        <div class="transport-buttons">
+          <button class="icon" id="prev" title="Previous frame (←)" aria-label="Previous frame"><svg><use href="#svg-prev"/></svg></button>
+          <button id="toggle" title="Play or pause (space)" aria-label="Play"><svg><use href="#svg-play"/></svg></button>
+          <button class="icon" id="next" title="Next frame (→)" aria-label="Next frame"><svg><use href="#svg-next"/></svg></button>
+        </div>
+        <div class="right">
+          <span class="sequence" title="Original camera sequence number"><small>SEQ</small><span id="sequence"></span></span>
+          <label class="picker"><select id="rate" aria-label="Playback speed">
+            <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="1.5">1.5×</option><option value="2">2×</option>
+          </select><svg><use href="#svg-angle"/></svg></label>
+          <button id="full" class="icon" aria-label="Full screen" title="Full screen (F)"><svg><use href="#svg-expand"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </main>
+  <dialog id="about">
+    <button class="icon" id="close" aria-label="Close"><svg><use href="#svg-close"/></svg></button>
+    <h2>About this drive</h2>
+    <p id="stats"></p>
+    <p>The road and surroundings come from the six recorded cameras. The chase camera, vehicle positions, hidden surfaces and blue path are estimates for offline replay. The speed comes from the recording.</p>
+    <p>The graph shows recorded speed. Amber ticks mark missing exposures. Playback skips these gaps. Select a jump to inspect it.</p>
+    <div id="gaps"></div>
+    <p>Press <kbd>Space</kbd> to play or pause. Use <kbd>←</kbd> or <kbd>→</kbd> to step one frame. Hold Shift to skip five seconds. Press <kbd>F</kbd> for full screen.</p>
+    <p id="credits" hidden></p>
+  </dialog>
+</body>
+</html>

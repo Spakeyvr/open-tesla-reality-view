@@ -4,7 +4,7 @@
 
 **[HW4 replay branch · start here](docs/HW4.md)**
 
-Build a six-camera chase replay from a synchronized TeslaCam ZIP. The example uses a wet intersection, a left turn and a tracked box truck. The images below are the original upstream demos.
+Build a six-camera chase replay from a synchronized TeslaCam ZIP. Try the 15-second turn or rebuild the full 14-section drive with a frame-by-frame camera comparison and local 3D viewer. The images below are the original upstream demos.
 
 **Your Tesla's dashcam footage, rebuilt as a 3D world you can fly through.**
 

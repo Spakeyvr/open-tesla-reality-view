@@ -155,3 +155,32 @@ def test_export_across_clip_boundary_is_exact(tmp_path):
     assert np.all(images[:5, :, 0] > 220) and np.all(images[5:, :, 2] > 220)
     drive.export_source(tmp_path, rows, cam, 36, tmp_path / "sample-%05d.jpg", 64, step=3, start_number=8)
     assert sorted(p.stem for p in tmp_path.glob("sample-*.jpg")) == ["sample-00008", "sample-00009", "sample-00010"]
+
+
+def test_crossing_expands_only_stopped_samples_and_keeps_departure_frame():
+    from tsplat import crossing
+
+    path = {"frames": [{"p": [k, 0, 0], "t": k / 6} for k in range(216)]}
+    ids, starts = crossing.restore_samples(path, 105, 829, 6, 36)
+    assert ids[104:244] == [104] * 140
+    assert ids[244] == 105 and ids[-1] == 215
+    assert starts[243:245] == [1458, 1459]
+    assert len(starts) == len(set(starts)) == 355
+    assert path["frames"][244]["t"] == pytest.approx(1459 / 36)
+    assert np.all(np.diff([x["t"] for x in path["frames"]]) > 0)
+
+
+def test_combining_windows_rejects_a_moving_join(tmp_path):
+    from tsplat import crossing, hw4, ingest
+
+    approach, departure, held = (tmp_path / s for s in ["a", "d", "h"])
+    rows = [sample(i) for i in range(16)]
+    for p, r in [(approach, rows[:4]), (departure, rows[8:]), (held, rows[:10])]:
+        p.mkdir()
+        (p / hw4.CLOCK).write_text(json.dumps({"fps": 36, "step": 2, "frames": r}))
+        (p / "meta.json").write_text(json.dumps({"width": 960, "cams": ingest.CAMS, "mask_movers": True, "fps": 18}))
+    assert crossing.layout(approach, departure, held)[-1] == 2
+    rows[10]["speed"] = 2
+    (departure / hw4.CLOCK).write_text(json.dumps({"fps": 36, "step": 2, "frames": rows[8:]}))
+    with pytest.raises(SystemExit, match="same stop"):
+        crossing.layout(approach, departure, held)
