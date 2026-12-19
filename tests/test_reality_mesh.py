@@ -264,3 +264,38 @@ def test_box_material_cache_is_separate_from_previous_atlas(tmp_path):
         previous.update(np.float32(track.size).tobytes())
         path = texture.texture_path(tmp_path, track, [], 192)
         assert (path.stem == previous.hexdigest()) == (kind != 3)
+
+
+def test_pickup_has_a_recessed_floor_and_raised_bed_rails():
+    width, height, length = size = PRIOR[2]
+    mesh = build(2, size, 320)
+    x, y, z = (mesh.xyz / [width / 2, height, length]).T
+    bed = (z > -0.44) & (z < -0.19)
+    for side in (-1, 1):
+        rail = bed & (x * side > 0.86)
+        assert np.max(y[rail]) > 0.63
+    assert 0.43 < y[bed & (abs(x) < 0.6)].max() < 0.48
+    cab = (z > -0.075) & (z < 0.09) & (y > 0.97) & (abs(x) < 0.52)
+    assert y[cab].max() > 0.995
+    assert np.ptp(y[cab]) > 0.004
+    assert np.max(np.abs(z)) <= 0.501
+
+
+@native
+def test_unobserved_pickup_cab_uses_measured_paint_and_separate_window(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    track = _track(2)
+    mesh = build(2, track.size, 512)
+    path = tmp_path / "truck.png"
+    texture.bake(track, [], 512, path)
+    atlas = cv2.imread(str(path))
+    x, y, w, h = mesh.charts["top"]
+    section = atlas[y : y + h, x : x + w].mean(axis=-1)
+    # Locate the centre of the back glass by its physical height on the cab.
+    q = np.argmin(np.linalg.norm(mesh.xyz / track.size - [0, 0.80, -0.14], axis=1))
+    u, v = np.rint(mesh.uv[q]).astype(int) - [x, y]
+    assert 0 <= u < w and 0 <= v < h
+    assert section[v, u] < section[v, u + w // 7] * 0.67
+    assert np.ptp(section[:, u]) > 40
+    assert section[v, u - w // 6] < section[v, u + w // 7] * 0.55
+    assert texture.texture_path(tmp_path, track, [], 512) != texture.texture_path(tmp_path, _track(1), [], 512)

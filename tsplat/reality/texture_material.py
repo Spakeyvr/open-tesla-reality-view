@@ -39,6 +39,54 @@ def _trim(atlas, mesh, paint, sky, box=False):
     trim[:, 12:] = np.clip(np.linspace(0.37, 1.08, len(trim))[:, None, None] * paint, 0, 255)
 
 
+def _pickup(color, top, x, y, z, paint, sky, light):
+    """Unobserved cab and bed materials, underneath the measured pixels.
+
+    The rear camera can see a following pickup's nose but no part of its
+    bed. Use the same geometry and paint as the observed parts. The small
+    centre lens is a passive dark reflector, with no inferred brake state.
+    """
+    ax = abs(x)
+    liner = top & (z > 0.024) & (z < 0.345)
+    if liner.any():
+        edge = np.minimum.reduce([0.89 - ax[liner], (z[liner] - 0.028) * 4, (0.34 - z[liner]) * 4])
+        occlusion = 1 - 0.44 * np.exp(-np.maximum(0, edge) * 9)
+        floor = 28 + 5.5 * np.cos(x[liner] * np.pi / 0.085)
+        rail = 39 + 14 * np.exp(-(((ax[liner] - 0.892) / 0.014) ** 2))
+        value = np.where(edge > 0.02, occlusion * floor, rail)
+        color[liner] = value[:, None] * light * np.array([1.04, 1.03, 0.97])
+
+    cab = top & (z >= 0.345) & (z < 0.389)
+    if cab.any():
+        u, v = x[cab], y[cab]
+        # A rounded rectangular reveal, black perimeter seal, tinted glass,
+        # window channels and a highlight along the sill.
+        dx = abs(u) - (0.68 - 0.33 * (v - 0.66))
+        dy = abs(v - 0.804) - 0.098
+        edge = np.hypot(np.maximum(dx, 0), 2 * np.maximum(dy, 0)) + np.minimum(np.maximum(dx, 2 * dy), 0)
+        base = paint * (0.78 + 0.29 * np.clip((v - 0.69) / 0.28, 0, 1))[:, None]
+        shade = 0.105 + 0.11 * np.clip((v - 0.73) / 0.185, 0, 1) + 0.023 * np.cos(4 * u - 16 * v)
+        shade -= 0.060 * np.exp(-(((abs(u) - 0.221) / 0.018) ** 2))
+        shade += 0.032 * np.exp(-(((abs(u) - 0.239) / 0.012) ** 2))
+        shade += 0.037 * np.exp(-(((v - 0.694) / 0.009) ** 2))
+        glass = sky * shade[:, None] + np.array([10, 10, 7]) * light
+        seal = np.array([18, 19, 18]) * light
+        base[edge < 0.048] = seal
+        amount = np.clip((0.017 - edge) / 0.013, 0, 1)
+        base += (glass - base) * amount[:, None]
+        band = np.maximum(abs(u) / 0.193, abs(v - 0.956) / 0.019)
+        base[band < 1.17] = seal
+        base[band < 0.88] = np.array([27, 24, 76]) * light
+        color[cab] = base
+
+    roof = top & (z >= 0.389) & (z < 0.644)
+    if roof.any():
+        edge = ax[roof] / 0.777
+        shape = np.clip(np.minimum(z[roof] - 0.389, 0.62 - z[roof]) * 25, 0, 1)
+        ribs = 0.022 * np.cos(edge * np.pi / 0.18) - 0.032 * np.sin(edge * np.pi / 0.18)
+        color[roof] *= (1 + shape * (ribs - 0.16 * edge**8))[:, None]
+
+
 def finish(mesh, track, views, rows, cols, texels, pixels, strength, walls):
     import cv2
 
@@ -52,6 +100,10 @@ def finish(mesh, track, views, rows, cols, texels, pixels, strength, walls):
     visible = strength > 0.40
     base = views[0].obs.color[1] if views else [97, 99, 94]
     paint = _color(pixels, body & visible, _color(pixels, visible & (y > 0.30) & (y < 0.58), base, 63), 60)
+    if kind == 2 and views and all(abs(np.sin(v.azimuth)) < 0.52 for v in views):
+        # A grille is a poor estimate of the paint on the unseen cab. Use
+        # the camera's vehicle-wide estimate when we have only axial views.
+        paint = np.asarray(np.median([v.obs.color[1] for v in views], axis=0), np.float32)
     if kind == 3:
         paint = _color(pixels, (strength > 0.14) & (abs(nx) > 0.7) & (y > 0.45) & (z < 0.70), paint, 78)
     ambient = views[0].ambient if views else None
@@ -93,10 +145,6 @@ def finish(mesh, track, views, rows, cols, texels, pixels, strength, walls):
         groove(np.where(cabin, ax - 0.705, 2), 0.011, 0.46)
         if kind in (1, 5):
             groove(np.where(cabin, ax - 0.667, 2), 0.015, -0.17)
-        if kind == 2:
-            bed = (z < 0.346) & (z > 0.024) & is_top & (ax < 0.89)
-            color[bed] = light * (29 + 4 * np.sin(x[bed] * 46))[:, None]
-            groove(np.where(is_top, z - 0.34, 2), 0.006, 0.6)
     if kind == 3:
         # Preserve panel-sized markings only where the entire side is measured.
         # Avoid glass on the flat box and record the specular edge of the rail.
@@ -192,6 +240,7 @@ def finish(mesh, track, views, rows, cols, texels, pixels, strength, walls):
         groove(np.where(cargo, z - 0.017, 2), 0.004, 0.27)
         tint(cargo & (z < 0.047) & (z > 0.025) & (y > 0.324) & (y < 0.354), [27, 28, 139])
     if kind == 2:
+        _pickup(color, is_top, x, y, z, paint, sky, light)
         blend[is_top & (z > 0.021) & (z < 0.355)] = 0
     if kind == 3:
         # A low camera can see the windshield but almost none of the bonnet.

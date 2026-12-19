@@ -74,6 +74,10 @@ def build(kind, size, resolution=512):
     arch_z = (radius * 1.085 / length) * np.sin(np.linspace(-np.pi / 2, np.pi / 2, steps + 1))
     knots = np.array(SECTIONS[kind])
     stations = np.concatenate([np.linspace(0, 1, steps * 3 + 1), knots[:, 0], *(a + arch_z for a in hubs)])
+    if kind == 2:
+        # Retain sharp returns at the ends of the bed and a rolled edge at
+        # the cab even when the camera saw the vehicle only from the front.
+        stations = np.r_[stations, 0.023, 0.026, 0.034, 0.04, 0.323, 0.332, 0.341, 0.35, 0.366, 0.375, 0.388]
     f = np.unique(stations.round(6))
     f = f[(f >= 0) & (f <= 1)]
     profile = PchipInterpolator(knots[:, 0], knots[:, 1:])
@@ -134,15 +138,24 @@ def build(kind, size, resolution=512):
         patch(x * side, y, z, name, f, 1 - y / height, -side)
 
     cross = np.array([-1, -0.971, -0.90, -0.76, -0.55, -0.29, 0, 0.29, 0.55, 0.76, 0.9, 0.971, 1])[:, None]
+    if kind == 2:
+        profile_x = [0.09, 0.18, 0.27, 0.36, 0.45, 0.54, 0.64, 0.74, 0.82, 0.865, 0.885, 0.915, 0.945, 0.974, 1]
+        cross = np.array([-v for v in reversed(profile_x)] + [0.0] + profile_x)[:, None]
     drop = 0.42 * cross**2 + 0.58 * cross**12
     top = crown - drop * (crown - y[-1])
     if kind == 3:
         # Straight cargo roof and rolled top rails meet at a small-radius fillet.
         top[:, f < 0.715] = (crown - (abs(cross) ** 16) * (crown - y[-1]))[:, f < 0.715]
     if kind == 2:
-        # Recessed bed liner, bounded by the raised tailgate and rails.
-        recess = np.clip(np.minimum(f - 0.026, 0.347 - f) * 72, 0, 1) * (abs(cross) < 0.95)
-        top = top - recess * 0.176 * height
+        # A recessed, ribbed floor, vertical inner walls and narrow rail caps.
+        ends = np.clip(np.minimum(f - 0.026, 0.341 - f) * 110, 0, 1)
+        recess = ends * np.clip((0.916 - abs(cross)) / 0.047, 0, 1)
+        floor_detail = 0.0045 * np.cos(cross * np.pi / 0.09)
+        top = top - recess * (0.198 * height - floor_detail)
+        top += 0.011 * ends * np.exp(-(((abs(cross) - 0.95) / 0.027) ** 2))
+        # Shallow, rounded stampings give the cab roof specular ridges.
+        crown_detail = np.clip(np.minimum(f - 0.378, 0.625 - f) * 27, 0, 1)
+        top -= 0.008 * crown_detail * (abs(cross) < 0.72) * (0.5 - 0.5 * np.cos(cross * np.pi / 0.18))
     # Arc length gives steep hatch glass sufficient texture resolution.
     s = np.r_[0, np.cumsum(np.hypot(np.diff(z), np.diff(crown)))]
     patch(cross * roof, top, z, "top", s / s[-1], cross * 0.5 + 0.5, 1)

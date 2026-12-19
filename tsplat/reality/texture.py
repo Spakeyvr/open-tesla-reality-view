@@ -123,6 +123,8 @@ def texture_path(cache, track, views, resolution):
     key = hashlib.sha256(f"traffic-v5/{track.kind}/{resolution}".encode())
     if track.kind == 3:
         key.update(b"/box-2")
+    if track.kind == 2:
+        key.update(b"/pickup-3")
     if getattr(track, "roof_only", False):
         key.update(b"/cab")
     key.update(np.asarray(track.size, dtype=np.float32).tobytes())
@@ -167,6 +169,10 @@ def prepare(rec, tracks, rig, cache):
                 views.append((exp, stream, i))
         max_side = max((max(v.obs.box[2:] - v.obs.box[:2]) for v, _, _ in views), default=0)
         res = next(s for s in (112, 192, 320, 512, 768) if s >= min(max_side * 1.35, 768))
+        # A vehicle between the chase rig and the car can cover a large
+        # area of the image even if a wide rear camera only saw its nose.
+        if t.kind == 2 and np.any(np.linalg.norm(t.centres[:, [0, 2]], axis=1) < 14):
+            res = max(res, 512)
         path = texture_path(cache, t, views, res)
         paths[t.uid] = (path, res)
         if path.exists():
@@ -411,6 +417,11 @@ def bake(track, views, res, path):
         indices, color, strength = samples
         if view.roof_only:
             strength *= np.clip((texels[indices, 1] / track.size[1] - 0.64) / 0.07, 0, 1)
+        if track.kind == 2:
+            # Foreshortening at a long bed can stretch a sliver of grille
+            # or taillight across its side. Keep the end panel itself.
+            side = np.abs(texels[indices, 3]) > 0.72
+            strength[side] *= np.clip((abs(np.sin(view.azimuth)) - 0.27) / 0.31, 0, 1)
         if track.kind == 3:
             side = np.sign(np.sin(view.azimuth))
             match = wall[indices] & (strength > 0.088) & (texels[indices, 3] * side > 0)
