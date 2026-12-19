@@ -61,7 +61,7 @@ WORK = Path("work")
 ROOT = Path(__file__).resolve().parent.parent
 
 
-VIEWER_FILES = ("index.html", "car.js", "look.js")
+VIEWER_FILES = ("index.html", "car.js", "look.js", "replay.js")
 
 
 def viewer_html():
@@ -124,6 +124,9 @@ def write_viewer_features(vd: Path) -> None:
         "model": (vd / "models" / "car.json").is_file(),
         "sounds": sounds,
     }
+    for kind in ("road", "traffic"):
+        if (vd / f"{kind}.json").is_file():
+            features[kind] = True
     (vd / "features.json").write_text(json.dumps(features))
 
 
@@ -293,7 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     a = cmd("import-hw4", "verify a synchronized TeslaCam ZIP and import its six views and frame clock", data=True)
     a.add_argument("archive", type=Path, help="ZIP containing sync.csv and TeslaCam/RecentClips")
-    a.add_argument("--rear-exclusion", type=Path, help="white pixels exclude edited areas of the rear image")
+    a.add_argument("--rear-exclusion", type=Path, help="white exclusion mask or JSON rear boundary profile")
 
     a = cmd("list", "list indexed clips with camera count and mean speed", data=True)
     a.add_argument("--all", action="store_true", help="include clips with fewer than 4 cameras")
@@ -349,6 +352,15 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--threads", type=int, default=8, help="CPU worker threads")
     a.add_argument("--reuse-matches", action="store_true", help="reuse completed feature matches for this run")
     a.add_argument("--sparse-only", action="store_true", help="stop before preparing training images")
+
+    a = cmd("surface", "fuse visible lane markings and pavement into a 3D road mesh")
+    a.add_argument("name", help="segmented and calibrated run")
+    a.add_argument("--ppm", type=int, default=48, help="texture pixels per metre")
+    a.add_argument("--half-width", type=int, default=9, help="metres to each side of the car")
+
+    a = cmd("traffic", "fit moving vehicles to the calibrated images")
+    a.add_argument("name", help="segmented and calibrated run")
+    a.add_argument("--truck", type=Path, required=True, help="reference quadrilaterals and estimated dimensions JSON")
 
     a = cmd(
         "recon",
@@ -499,6 +511,10 @@ def build_parser() -> argparse.ArgumentParser:
     a = cmd("view", "serve the replay viewer locally and open it (works offline; vendored three.js/Spark)")
     a.add_argument("name", help="run name")
     a.add_argument("--port", type=int, default=8765, help="local port")
+
+    a = cmd("bundle", "save a standalone folder containing the local viewer, clips and telemetry")
+    a.add_argument("name", help="reconstructed run")
+    a.add_argument("--out", type=Path, required=True, help="new directory outside the source tree")
 
     a = cmd(
         "render",
@@ -933,6 +949,21 @@ def dispatch(args) -> None:
         child = subprocess.run(cmd)
         if child.returncode:
             raise SystemExit(130 if child.returncode == -2 else child.returncode)
+    elif c == "traffic":
+        from . import boxtruck
+
+        work = need_prep(args.name)
+        need_files = ["viewer/path.json", "calibration.json", "instances/front/detections.json"]
+        if not all((work / f).is_file() for f in need_files):
+            raise SystemExit("segment and calibrate the run first")
+        boxtruck.build(work, args.truck)
+        install_viewer(work / "viewer")
+    elif c == "surface":
+        from . import road
+
+        work = need_prep(args.name)
+        road.build(work, args.ppm, args.half_width)
+        install_viewer(work / "viewer")
     elif c == "recon":
         cmd_recon(args)
     elif c == "clean":
@@ -966,6 +997,12 @@ def dispatch(args) -> None:
             metres=args.metres,
             source=args.source,
         )
+    elif c == "bundle":
+        from . import bundle
+
+        vd = need_recon(args.name, "viewer/scene.ply", "viewer/path.json") / "viewer"
+        install_viewer(vd)
+        bundle.build(vd, args.out, VIEWER_FILES)
     elif c == "view":
         cmd_view(args)
     elif c == "render":

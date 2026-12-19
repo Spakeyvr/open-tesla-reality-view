@@ -123,6 +123,31 @@ def timeline(groups: dict, telemetry: list[dict], fps: float) -> dict:
     }
 
 
+def rear_exclusion(source: Path, size: tuple[int, int]) -> Image.Image:
+    """Return white for usable pixels. Accept a binary exclusion image or a bottom-edge profile."""
+    if source.suffix.lower() == ".json":
+        spec = json.loads(source.read_text())["rearExclusion"]
+        width, height = size
+        edge = spec["firstExcludedRow"]
+        stride = spec["stride"]
+        if (
+            list(size) != spec["imageSize"]
+            or not isinstance(stride, int)
+            or stride < 1
+            or len(edge) != math.ceil((width - 1) / stride) + 1
+            or not all(0 <= v <= height for v in edge)
+        ):
+            raise ValueError(f"rear exclusion profile must match {size}")
+        xs = np.minimum(np.arange(len(edge)) * stride, width - 1)
+        boundary = np.floor(np.interp(np.arange(width), xs, edge)) - 3
+        usable = np.arange(height)[:, None] < boundary[None, :]
+        return Image.fromarray(usable.astype("uint8") * 255)
+    with Image.open(source) as mask:
+        if mask.size != size:
+            raise ValueError(f"rear exclusion mask must match {size}")
+        return ImageOps.invert(mask.convert("L").point(lambda v: 255 if v > 127 else 0))
+
+
 def _unpack(archive: zipfile.ZipFile, stage: Path, rear_mask: Path | None) -> None:
     counts = Counter(archive.namelist())
     if counts["sync.csv"] != 1 or archive.getinfo("sync.csv").file_size > 64 * 1024**2:
@@ -163,11 +188,8 @@ def _unpack(archive: zipfile.ZipFile, stage: Path, rear_mask: Path | None) -> No
     (stage / "sync.csv").write_bytes(raw)
     (stage / CLOCK).write_text(json.dumps(clock, allow_nan=False))
     if rear_mask:
-        with Image.open(rear_mask) as mask:
-            if mask.size != sizes["back"]:
-                raise ValueError(f"rear exclusion mask must match {sizes['back']}")
-            (stage / "egomask").mkdir()
-            ImageOps.invert(mask.convert("L").point(lambda v: 255 if v > 127 else 0)).save(stage / "egomask/back.png")
+        (stage / "egomask").mkdir()
+        rear_exclusion(rear_mask, sizes["back"]).save(stage / "egomask/back.png")
     print(f"{len(telemetry)} instants, {len(clock['gaps'])} sequence gaps, {clock['distance_m']:.1f} m estimated")
 
 

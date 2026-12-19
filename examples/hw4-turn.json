@@ -1,0 +1,21 @@
+{
+  "description": "First 20 seconds of the synchronized sample. Two manually marked quadrilaterals, clockwise from the top left. Dimensions are estimates in metres.",
+  "imageSize": [1152, 746],
+  "sampleHz": 6,
+  "rearExclusion": {
+    "imageSize": [1448, 938],
+    "stride": 32,
+    "firstExcludedRow": [
+      528, 554, 579, 605, 630, 652, 664, 676, 688, 700, 713, 725, 737, 745, 749, 752,
+      756, 760, 764, 767, 771, 775, 778, 776, 773, 771, 769, 767, 765, 763, 761, 759,
+      755, 750, 746, 741, 737, 732, 728, 723, 712, 699, 687, 675, 663, 651, 648
+    ]
+  },
+  "rear": { "frame": 0, "points": [[451, 175], [788, 184], [783, 480], [445, 474]] },
+  "side": { "frame": 36, "points": [[162, 256], [244, 230], [234, 407], [153, 389]] },
+  "width": 2.44,
+  "height": 2.94,
+  "sill": 0.76,
+  "boxLength": 4.8,
+  "rearAxle": 1.52
+}

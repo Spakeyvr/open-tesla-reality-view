@@ -2,6 +2,10 @@
 
 # Open Tesla Reality View
 
+**[HW4 replay branch · start here](docs/HW4.md)**
+
+Build a six-camera chase replay from a synchronized TeslaCam ZIP. The example uses a wet intersection, a left turn and a tracked box truck. The images below are the original upstream demos.
+
 **Your Tesla's dashcam footage, rebuilt as a 3D world you can fly through.**
 
 Pull the USB drive from your glovebox, run `ingest`, `prep`, `recon` and `view`, and replay your drive as a

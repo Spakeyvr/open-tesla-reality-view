@@ -356,11 +356,28 @@ def _fingerprint(viewer_dir: Path, opts: Options) -> dict:
     scene = viewer_dir / "scene.ply"
     st = scene.stat() if scene.exists() else None
     page = viewer_dir / "index.html"
+    # Include the overlay modules and their inputs. Re-installing identical JS is
+    # common, so compare contents rather than modification times for these files.
+    inputs = [
+        "car.js",
+        "look.js",
+        "replay.js",
+        "path.json",
+        "telemetry.json",
+        "features.json",
+        "road.json",
+        "traffic.json",
+    ]
+    assets = [viewer_dir / name for name in inputs]
+    for folder in ("traffic", "road"):
+        assets.extend(sorted((viewer_dir / folder).glob("*")))
+    extras = {str(p.relative_to(viewer_dir)): hashlib.sha256(p.read_bytes()).hexdigest() for p in assets if p.is_file()}
     return {
         "size": list(opts.size), "aspect": opts.aspect, "cam": opts.cam, "fps": opts.fps,
         "start": opts.start, "end": opts.end,
         "viewer": hashlib.sha256(page.read_bytes()).hexdigest() if page.exists() else None,
-        "scene": [st.st_size, int(st.st_mtime)] if st else None,
+        "scene": [st.st_size, st.st_mtime_ns] if st else None,
+        "assets": extras,
     }  # fmt: skip
 
 

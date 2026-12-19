@@ -1,0 +1,73 @@
+# A six-camera HW4 replay
+
+The first target is a 15-second chase view of a left turn on a wet road. It uses only a synchronized dashcam export, its embedded telemetry and locally downloaded software and model weights. All input footage and generated assets stay on disk.
+
+The output includes a static 3D Gaussian scene, an estimated road surface, the camera car, and a tracked vehicle. The blue strip shows the path the car actually drove. The fitted geometry is approximate. Use it for offline replay only.
+
+## Reproduce the turn
+
+Use the repository root as the working directory. This example uses Python 3.12, uv, FFmpeg and ffprobe on Apple silicon. The rig solver uses [PyCOLMAP](https://colmap.github.io/pycolmap/pycolmap.html) directly. The generic `otrv recon` pipeline still requires a system COLMAP executable. The calibrated workflow below passes `--skip-sfm` to reuse the solved model.
+
+1. Install the extras, [Brush 0.3.0](https://github.com/ArthurBrussee/brush/releases/tag/v0.3.0) and Chromium.
+
+```sh
+uv sync --frozen --extra rig --extra movers --extra render --python 3.12
+source .venv/bin/activate
+otrv setup-brush
+playwright install chromium
+```
+
+2. Download trusted local [YOLO26 segmentation weights](https://docs.ultralytics.com/models/yolo26/) and check their hash. Review the [Ultralytics license](https://www.ultralytics.com/license) for your application.
+
+```sh
+mkdir -p work/models
+curl --fail --location https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26x-seg.pt -o work/models/yolo26x-seg.pt
+echo "92b3de0065766a17180d6219858717dc9d03cdce8a3ca9576c97fd75aabb64f3  work/models/yolo26x-seg.pt" | shasum -a 256 -c -
+```
+
+3. Import the synchronized ZIP into an unused directory and select the first 20 seconds for reconstruction. The first two seconds and last three provide extra views for the final 15-second shot.
+
+```sh
+otrv import-hw4 "$HOME/Downloads/TeslaCam-HW4.zip" --data data/hw4 --rear-exclusion examples/hw4-turn.json
+otrv prep 2000-01-01_12-00-00 --data data/hw4 --name turn --start 0 --dur 20 --fps 6 --width 1152
+otrv segment turn --weights work/models/yolo26x-seg.pt --device mps --size 1152 --batch 4
+otrv calibrate turn --threads 8
+```
+
+4. Train the background, reconstruct visible pavement, and fit the moving truck. The smaller first run saves 12 viewable PLY exports. For the more detailed version use 15,000 steps, 640,000 splats and an interval of 1,500.
+
+```sh
+otrv recon turn --skip-sfm --steps 6000 --max-splats 480000 --sky ignore --checkpoint-steps 500
+otrv surface turn
+otrv traffic turn --truck examples/hw4-turn.json
+otrv bench turn
+otrv view turn
+```
+
+5. Export the video or save an independent replay folder. Stop the viewer with Ctrl+C before using the same terminal.
+
+```sh
+otrv render turn --cam chase --fps 36 --size 1920x1080 --start 2 --end 17 --out work/turn.mp4
+otrv bundle turn --out "work/HW4 Replay"
+```
+
+The bundle includes the six source previews and vehicle telemetry. It serves only on the local loopback interface. On a Mac, double-click **Open Replay.command**. It uses the built-in car and excludes custom car models, music, and the raw training scene.
+
+## What the importer checks
+
+- The synchronized archive must contain `sync.csv` in the root and six original-named MP4s per timestamp in `TeslaCam/RecentClips/`. It reads only those names. Other files, including scripts, are ignored.
+- The CSV needs `filename_timestamp`, `output_frame_index`, `frame_seq_no`, and `heading_change_deg`. Every video is checked against the sequence, frame count, dimensions and frame rate. The supplied export uses 36 fps and no B-frames.
+- The index separates compacted video playback time from the original capture clock. The supplied drive has 10,655 synchronized instants, seven sequence gaps and eight continuous spans. See `data/hw4/hw4-clock.json` for their bounds. A single rig solve must stay within one span. The first exposure is preserved when sampling. Select a frame rate that divides the source rate.
+- `examples/hw4-turn.json` contains a conservative boundary for the edited bottom of the rear recording and two manually identified truck panels at 6 Hz. Other recordings need their own annotations. For an original rear recording without an edited region, omit `--rear-exclusion`. A full-resolution white-on-black exclusion PNG also works.
+- `work/turn/exposures.csv` maps each sample to an original frame and timestamp. `work/turn/calibration.json` contains the estimated camera poses and image support. The solver uses approximate camera positions, integrated speed and relative heading as priors. An image needs at least 15 matched landmarks to count as supported in that report.
+- The road uses masked camera pixels projected onto a surface fitted to static landmarks. It blends earlier and later exposures. Near the ends of the drive and around occlusions some pavement will be absent or blurred. The truck has measured image textures and assumed physical dimensions. Its trajectory is a fitted motion estimate. The example does not recover every person or vehicle.
+
+## Recovery
+
+Re-running `prep` with an existing run name replaces its derived files. Choose a new name to preserve a result. The importer refuses to overwrite an existing data folder.
+
+If the calibration was interrupted **after matching completed**, confirm `matched.json` exists and use `otrv calibrate turn --reuse-matches`. A completed calibration has `calibration.json`, `dense_base/sparse/images.txt` and `viewer/path.json`. If training stops after that, copy any desired files from `splat/` before re-running the training command with `--skip-sfm`. PLY exports contain scene geometry. The optimizer starts a fresh run. The interval must evenly divide the total step count. The renderer reuses complete cached frames when inputs and settings match.
+
+## Example provenance
+
+The synchronized export derives from [cfahlgren1/tesla-fsd-drive-5min](https://huggingface.co/datasets/cfahlgren1/tesla-fsd-drive-5min) by cfahlgren1, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The input was synchronized, re-encoded and partially reconstructed at the rear. This workflow adds estimated geometry, object tracks, camera motion and a synthetic vehicle model. No recording, weights or derived scene is included in this branch. See [Tesla's published Dashcam protobuf](https://github.com/teslamotors/dashcam/blob/master/dashcam.proto) for embedded field definitions.

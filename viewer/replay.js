@@ -1,0 +1,145 @@
+// Optional layers built from the same camera exposures as the splat.
+export async function makeReplay(THREE, features, scene, look, M, up) {
+  const loader = new THREE.TextureLoader();
+  const surface = new THREE.Group();
+  scene.add(surface);
+  const texture = async (url) => {
+    const map = await loader.loadAsync(url);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.anisotropy = 4;
+    return map;
+  };
+  if (features?.road) {
+    const { tiles } = await fetch("road.json").then(r => r.json());
+    await Promise.all(tiles.map(async tile => {
+      const { rows, cols } = tile;
+      const uv = [], faces = [];
+      for (let i = 0; i < rows; ++i) for (let j = 0; j < cols; ++j) {
+        uv.push(j / (cols - 1), 1 - i / (rows - 1));
+        if (i + 1 < rows && j + 1 < cols) {
+          const k = i * cols + j;
+          faces.push(k, k + 1, k + cols, k + 1, k + 1 + cols, k + cols);
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(tile.xyz, 3));
+      g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+      g.setIndex(faces);
+      g.computeVertexNormals(); // GTAO reads the mesh normals even for unlit road textures.
+      const mat = new THREE.MeshBasicMaterial({ map: await texture(tile.map), side: THREE.DoubleSide,
+        transparent: true, depthWrite: false, toneMapped: false });
+      mat.forceSinglePass = true;
+      const mesh = new THREE.Mesh(g, mat);
+      mesh.renderOrder = -20;
+      surface.add(mesh);
+    }));
+    look.adoptOverlay(surface);
+  }
+  const vehicles = [];
+  if (features?.traffic) {
+    const data = await fetch("traffic.json").then(r => r.json());
+    for (const track of data.tracks) {
+      if (track.kind !== "boxTruck") continue;
+      const body = await boxTruck(THREE, track, texture);
+      body.scale.setScalar(M);
+      look.adoptOverlay(body);
+      scene.add(body);
+      vehicles.push({ body, frames: track.frames.map(a => ({
+        t: a.t, p: new THREE.Vector3(...a.p), f: new THREE.Vector3(...a.f),
+      })) });
+    }
+  }
+  const matrix = new THREE.Matrix4(), forward = new THREE.Vector3(), left = new THREE.Vector3();
+  return {
+    update(t, show, driving) {
+      surface.visible = show;
+      for (const { body, frames } of vehicles) {
+        body.visible = show && !driving && t >= frames[0].t && t <= frames.at(-1).t;
+        if (!body.visible) continue;
+        let lo = 1, hi = frames.length - 1;
+        while (lo < hi) {
+          const m = (lo + hi) >> 1;
+          if (frames[m].t < t) lo = m + 1;
+          else hi = m;
+        }
+        const a = frames[lo - 1], b = frames[lo], k = (t - a.t) / (b.t - a.t);
+        body.position.lerpVectors(a.p, b.p, k);
+        forward.lerpVectors(a.f, b.f, k).normalize();
+        left.crossVectors(up, forward).normalize();
+        forward.crossVectors(left, up).normalize();
+        body.quaternion.setFromRotationMatrix(matrix.makeBasis(left, up, forward));
+      }
+    },
+  };
+}
+
+function contact(T, root, width, length, z) {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 128;
+  const ctx = canvas.getContext("2d");
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, "rgba(0,0,0,.8)");
+  g.addColorStop(0.58, "rgba(0,0,0,.47)");
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const shadow = new T.Mesh(new T.PlaneGeometry(width * 1.65, length * 1.55),
+    new T.MeshBasicMaterial({ map: new T.CanvasTexture(canvas), transparent: true, depthWrite: false, toneMapped: false }));
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.set(0, 0.02, z);
+  shadow.renderOrder = -5;
+  root.add(shadow);
+}
+
+async function boxTruck(T, track, texture) {
+  const { width: w, height: h, sill, boxLength: len, rearAxle } = track;
+  const [rear, side] = await Promise.all(["rear","side"].map(x => texture("traffic/" + x + ".png")));
+  const root = new T.Group();
+  // The measured rear face is the local origin. Body axes are left, up, forward.
+  const matte = color => new T.MeshBasicMaterial({ color, toneMapped: false });
+  const paint = matte(0xa6b1a9), bright = matte(0xbcc4bd), metal = matte(0x687472);
+  const rubber = matte(0x1b2223), dark = matte(0x313d3e), steel = matte(0x505c5c);
+  const add = (geometry, material, x, y, z) => {
+    const m = new T.Mesh(geometry, material);
+    m.position.set(x, y, z);
+    root.add(m);
+    return m;
+  };
+  const block = (x, y, z, dx, dy, dz, mat) => add(new T.BoxGeometry(dx, dy, dz), mat, x, y, z);
+  const face = (map, size, x, y, z, yaw) => {
+    const m = add(new T.PlaneGeometry(size, h - sill),
+      new T.MeshBasicMaterial({ map, toneMapped: false }), x, y, z);
+    m.rotation.y = yaw;
+  };
+  const mid = (h + sill) / 2;
+  block(0, mid, len / 2, w, h - sill, len, paint);
+  face(rear, w, 0, mid, -0.005, Math.PI);
+  face(side, len, w / 2 + 0.005, mid, len / 2, Math.PI / 2);
+  block(0, h + 0.01, len / 2, w, 0.02, len, bright);
+  for (let z = 0.17; z < len; z += 0.64) block(0, h + 0.022, z, w - 0.08, 0.006, 0.022, paint);
+  block(0, sill - 0.09, len / 2 + 0.5, 1.65, 0.25, len + 1.2, dark);
+  block(0, sill - 0.065, 0, w - 0.17, 0.14, 0.18, rubber);
+  block(0, 0.41, -0.07, w, 0.09, 0.16, dark);
+  block(0, 0.44, -0.16, w, 0.026, 0.035, metal);
+  block(0, 0.35, rearAxle, 1.9, 0.1, 0.13, dark);
+  block(0, 0.89, len + 1.03, 1.99, 0.85, 2.08, paint);
+  block(0, 1.63, len + 0.64, 1.88, 0.77, 1.26, dark);
+  block(0, 2.03, len + 0.61, 1.95, 0.12, 1.34, bright);
+  block(0, 0.71, len + 2.1, 1.89, 0.25, 0.08, steel);
+  block(0, 1.04, len + 2.09, 1.12, 0.34, 0.04, rubber);
+  const wheels = new T.CylinderGeometry(0.37, 0.37, 0.32, 32);
+  const hubs = new T.CylinderGeometry(0.213, 0.213, 0.333, 20);
+  for (const sign of [-1, 1]) {
+    block(sign * (w / 2 - 0.02), h, len / 2, 0.05, 0.077, len + 0.02, metal);
+    block(sign * 0.73, 0.59, 0.025, 0.075, 0.34, 0.09, dark);
+    block(sign * 0.93, 0.38, rearAxle - 0.52, 0.38, 0.39, 0.035, rubber);
+    block(sign * 1.06, 1.58, len + 0.85, 0.2, 0.23, 0.1, dark);
+    for (const z of [rearAxle, len + 1.46]) {
+      const x = sign * (z === rearAxle ? 0.94 : 0.88);
+      add(wheels, rubber, x, 0.37, z).rotation.z = Math.PI / 2;
+      add(hubs, steel, x, 0.37, z).rotation.z = Math.PI / 2;
+    }
+  }
+  contact(T, root, w, len + 1.9, (len + 1.9) / 2);
+  return root;
+}

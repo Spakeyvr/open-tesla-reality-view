@@ -530,6 +530,9 @@ if (!look) {
 }
 look.adoptCar(carApi.group); // the built-in car, or the user's model if it already finished loading
 window.otrvLook = look; // test hook: quality level, targets
+const replay = (FEATURES?.road || FEATURES?.traffic)
+  ? await import("./replay.js").then(m => m.makeReplay(THREE, FEATURES, scene, look, M, UP))
+  : null;
 
 // ---- recorded path: Catmull-Rom positions and (smoothed) headings ----
 const CAM_HEIGHT = path.camHeight ?? 1.4; // front camera height above road (m)
@@ -1995,6 +1998,7 @@ function loop(now) {
   }
 
   if (mode === "drive" && ready) {
+    replay?.update(clock, true, true);
     driveFrame(rdt);
     look.refreshEnv(car.position, { hide: [ribbon] });
     car.visible = carSettled && carVisibleFrom(camera);
@@ -2006,6 +2010,7 @@ function loop(now) {
   readInput(rdt); // gamepad buttons (Start / Y / Back) and the horn also work during replay
   const ps = poseAt(clock);
   placeCar(ps, clock);
+  replay?.update(clock, ready, false);
   updateRibbon(clock);
   if (ready && carSettled) look.refreshEnv(car.position, { hide: [ribbon] });
   updateCamera(ps, dt, rdt);
@@ -2091,6 +2096,7 @@ async function renderFrame(t, layer = "full", opts = {}) {
   applyPose(modePose);
   camera.updateMatrixWorld();
   const overlay = layer !== "splat";
+  replay?.update(t, overlay, false);
   car.visible = overlay && carVisibleFrom(camera);
   ribbon.visible = overlay;
   // hide the SparkRenderer mesh itself: hiding only the SplatMesh would still draw the last sorted splats
