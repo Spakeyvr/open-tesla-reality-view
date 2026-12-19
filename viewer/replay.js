@@ -132,8 +132,12 @@ function bendMask(T, geometry, { rows, cols, xyz }, M, up, camera) {
 async function signals(T, data, scene, look, texture, up) {
   const lamps = await Promise.all(data.panels.map(async panel => {
     const states = await Promise.all(panel.states.map(async s => ({ at: s.at, map: await texture(s.map) })));
-    const material = new T.MeshBasicMaterial({ map: states[0].map, toneMapped: false });
+    // The background photographs are transparent depth meshes. Draw the
+    // measured light in the same pass, after the photograph and before road
+    // users. Retain normal depth testing for nearer foreground geometry.
+    const material = new T.MeshBasicMaterial({ map: states[0].map, toneMapped: false, transparent: true });
     const mesh = new T.Mesh(new T.PlaneGeometry(...panel.size), material);
+    mesh.renderOrder = -30;
     mesh.position.fromArray(panel.p);
     mesh.up.copy(up);
     mesh.lookAt(mesh.position.clone().add(new T.Vector3(...panel.f)));
