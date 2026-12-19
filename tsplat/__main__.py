@@ -4,6 +4,7 @@ otrv doctor                                check tools (ffmpeg, COLMAP 4+, Brush
 otrv setup-brush                           download + verify Brush v0.3.0 (the splat trainer)
 otrv ingest [--src /Volumes/X/TeslaCam]    copy + index footage into the data dir
 otrv import-hw4 DRIVE.zip --data DIR       verify and index a synchronized six-view ZIP
+otrv reality INPUT --out MOVIE.mp4          build a continuous chase view from an HW4 recording
 otrv list                                  clips with 4+ cameras and their mean speed
 otrv suggest                               best 20 s windows of 10-40 mph driving, as prep commands
 otrv egomask                               optional, once: mask your car's body (needs 8+ clips)
@@ -297,6 +298,10 @@ def build_parser() -> argparse.ArgumentParser:
     a = cmd("import-hw4", "verify a synchronized TeslaCam ZIP and import its six views and frame clock", data=True)
     a.add_argument("archive", type=Path, help="ZIP containing sync.csv and TeslaCam/RecentClips")
     a.add_argument("--rear-exclusion", type=Path, help="white exclusion mask or JSON rear boundary profile")
+
+    from .reality.cli import arguments as reality_args
+
+    reality_args(cmd("reality", "render a TeslaCam ZIP, folder or MP4 as a continuous HW4 chase movie"))
 
     a = cmd("list", "list indexed clips with camera count and mean speed", data=True)
     a.add_argument("--all", action="store_true", help="include clips with fewer than 4 cameras")
@@ -945,6 +950,10 @@ def dispatch(args) -> None:
     elif c == "import-hw4":
         doctor.preflight("ingest")
         hw4.import_drive(args.archive, Path(args.data), args.rear_exclusion)
+    elif c == "reality":
+        from .reality.cli import execute
+
+        execute(args)
     elif c == "list":
         cmd_list(args)
     elif c == "suggest":

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reality View · Local 3D replay</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark; font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+body{margin:0;overflow:hidden;background:#172329;color:#fcfdff}
+canvas{display:block;width:100vw;height:100dvh;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+header,footer,#status{position:fixed;z-index:2;display:flex;align-items:center;gap:14px}
+header{left:24px;top:24px;pointer-events:none;text-shadow:0 1px 5px #000b}
+header strong{font-weight:620;letter-spacing:-.03em;font-size:19px}
+#note{font-weight:500;opacity:.92}
+footer,#status{background:rgba(15,20,23,.88);border:1px solid #fff3;backdrop-filter:blur(16px);box-shadow:0 2px 20px #0001}
+footer{left:50%;bottom:22px;transform:translateX(-50%);width:min(980px,94%);border-radius:16px;padding:12px 14px}
+button,input{cursor:pointer;accent-color:#69b8ff}
+input{flex:1;min-width:40px}
+button{color:inherit;font:inherit;font-weight:550;border:0;border-radius:10px;padding:10px 12px;background:none}
+button:hover,button[aria-pressed=true]{background:#ffffff21}
+button:focus-visible,input:focus-visible{outline:2px solid #89c8ff}
+#play{background:#e2f2ff;color:#0c1b29;min-width:68px}
+time{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:13px}
+#status{max-width:90%;left:50%;top:50%;transform:translate(-50%,-50%);padding:16px 21px;border-radius:13px}
+[hidden]{display:none!important}
+@media(max-width:770px){footer{gap:4px;padding:8px}#note,#path,#step{display:none}button{padding:9px 6px}}
+@media(max-width:520px){#overhead,#reset{display:none}}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three/three.module.min.js","three/addons/":"./vendor/three/addons/"}}</script>
+</head>
+<body>
+<header><strong>Reality View</strong><span id="note">Drag to orbit · Scroll to zoom · Right-drag to pan</span></header>
+<div id="status" role="status">Loading 3D scene…</div>
+<footer hidden>
+  <button id="play" title="Space">Play</button>
+  <time id="clock">0:00.00</time>
+  <input id="seek" aria-label="Frame" type="range" min="0" value="0" step="1">
+  <button id="step" title="Right arrow">Step</button>
+  <button id="reset" title="1">Chase</button>
+  <button id="overhead" title="2">Above</button>
+  <button id="path" aria-pressed="true" title="P">Path</button>
+</footer>
+<script type="module" src="./world.js"></script>
+</body></html>

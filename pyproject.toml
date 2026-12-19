@@ -78,6 +78,12 @@ packages = ["tsplat"]
 "viewer/drive.html" = "tsplat/viewer/drive.html"
 "viewer/drive.css" = "tsplat/viewer/drive.css"
 "viewer/drive.js" = "tsplat/viewer/drive.js"
+"viewer/cloud.js" = "tsplat/viewer/cloud.js"
+"viewer/model-y.js" = "tsplat/viewer/model-y.js"
+"viewer/world.html" = "tsplat/viewer/world.html"
+"viewer/world.js" = "tsplat/viewer/world.js"
+"viewer/path.js" = "tsplat/viewer/path.js"
+"viewer/road-users.js" = "tsplat/viewer/road-users.js"
 "viewer/vendor" = "tsplat/viewer/vendor"
 
 [build-system]

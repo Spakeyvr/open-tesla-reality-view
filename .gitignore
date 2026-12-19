@@ -11,6 +11,12 @@ sync.csv
 exposures.csv
 hw4-clock.json
 drive.json
+Reality.json
+*.world/
+* Reality.json
+**/reality/instances/
+**/reality/geometry/
+**/reality/renders/
 traffic.json
 backdrop.json
 road.json

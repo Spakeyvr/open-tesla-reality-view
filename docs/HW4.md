@@ -1,5 +1,7 @@
 # A six-camera HW4 replay
 
+> This guide reproduces the earlier, recording-specific experiments. For automatic reconstruction of a new recording, use [the current chase replay workflow](REALITY.md).
+
 Start with a [15-second left turn](#reproduce-the-turn) or [rebuild the full drive](#rebuild-the-full-drive). Both use the synchronized dashcam export, its embedded telemetry and locally downloaded software and model weights. All input footage and generated assets stay on disk.
 
 The output includes a static 3D Gaussian scene, an estimated road surface, the camera car, and tracked vehicles. The blue strip shows the path the car actually drove. The fitted geometry is approximate. Use it for offline replay only.

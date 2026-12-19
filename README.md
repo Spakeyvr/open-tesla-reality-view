@@ -2,9 +2,9 @@
 
 # Open Tesla Reality View
 
-**[HW4 replay branch · start here](docs/HW4.md)**
+**[Build a chase replay from your own HW4 recording](docs/REALITY.md)**
 
-Build a six-camera chase replay from a synchronized TeslaCam ZIP. Try the 15-second turn or rebuild the full 14-section drive with a frame-by-frame camera comparison and local 3D viewer. The images below are the original upstream demos.
+Drop a TeslaCam ZIP, folder or original camera MP4 into the [Mac launcher](tools/RealityView/README.md), or run `otrv reality`. Get a 3D replay, a chase movie and an optional synchronized camera comparison. The [older example workflow](docs/HW4.md) is still available. The images below are the original upstream demos.
 
 **Your Tesla's dashcam footage, rebuilt as a 3D world you can fly through.**
 
