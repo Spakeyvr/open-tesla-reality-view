@@ -272,6 +272,7 @@ def test_signal_stops_the_server_and_kills_the_build(tmp_path, sleeper, sig):
     it within seconds, the build's process group dies with it, and the job is resumable (interrupted)."""
     pytest.importorskip("fastapi", reason="needs `uv sync --extra studio`")
     import threading
+    import urllib.error
     import urllib.request
 
     from tsplat.studio import server
@@ -289,7 +290,20 @@ def test_signal_stops_the_server_and_kills_the_build(tmp_path, sleeper, sig):
         pid = wait_pid(tmp_path / "pid", timeout=20)
         assert jobs.pgid_alive(pid)
         req = urllib.request.Request(f"http://127.0.0.1:{port}/api/jobs/slow/events", headers={"X-OTRV-Token": "tok"})
-        stream = urllib.request.urlopen(req, timeout=20)  # held open while we signal
+        # Lifespan starts the build before Uvicorn binds the port. A child PID
+        # alone does not mean we can open the event stream yet, especially
+        # while encoding video. Retry only that brief connection refusal.
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                stream = urllib.request.urlopen(req, timeout=20)  # held open while we signal
+                break
+            except urllib.error.URLError as exc:
+                if not isinstance(exc.reason, ConnectionRefusedError) or proc.poll() is not None:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         reader = threading.Thread(target=stream.read, daemon=True)
         reader.start()
         time.sleep(0.3)
