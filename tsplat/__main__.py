@@ -124,7 +124,7 @@ def write_viewer_features(vd: Path) -> None:
         "model": (vd / "models" / "car.json").is_file(),
         "sounds": sounds,
     }
-    for kind in ("road", "traffic"):
+    for kind in ("road", "traffic", "backdrop"):
         if (vd / f"{kind}.json").is_file():
             features[kind] = True
     (vd / "features.json").write_text(json.dumps(features))
@@ -354,10 +354,22 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--sparse-only", action="store_true", help="stop before preparing training images")
     a.add_argument("--fixed-rig", type=Path, help="lock the lens and mount parameters from another calibration.json")
 
+    a = cmd("hold", "extend a calibrated run across a verified stop, preserving the original", data=True)
+    a.add_argument("source", help="reconstructed run ending at rest")
+    a.add_argument("--name", required=True, help="new playback run")
+    a.add_argument("--frames", type=int, required=True, help="additional recorded frames on the video clock")
+    a.add_argument("--weights", type=Path, required=True, help="local segmentation weights")
+    a.add_argument("--device", help="segmentation device, for example mps")
+
     a = cmd("surface", "fuse visible lane markings and pavement into a 3D road mesh")
     a.add_argument("name", help="segmented and calibrated run")
     a.add_argument("--ppm", type=int, default=48, help="texture pixels per metre")
     a.add_argument("--half-width", type=int, default=9, help="metres to each side of the car")
+
+    a = cmd("backdrop", "anchor distant camera detail to the 3D scene (requires the quality extra)")
+    a.add_argument("name", help="segmented and calibrated run")
+    a.add_argument("--stride", type=int, default=1, help="sample every N prepared exposures")
+    a.add_argument("--front-only", action="store_true", help="leave out the two pillar cameras")
 
     a = cmd("traffic", "fit moving vehicles to the calibrated images")
     a.add_argument("name", help="segmented and calibrated run")
@@ -535,6 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--size", help="WxH in pixels, even (default: from --aspect: 1920x1080, 1080x1920, 1080x1080)")
     a.add_argument("--aspect", choices=list(render.ASPECT_SIZES), help="16:9 hero, 9:16 vertical, 1:1 loop")
     a.add_argument("--cam", choices=render.CAMS, default="chase", help="camera")
+    a.add_argument("--single-pass", action="store_true", help="capture the final frames directly without enhancement")
     a.add_argument("--start", type=float, default=0.0, help="start time in seconds (replay time)")
     a.add_argument("--end", type=float, help="end time in seconds (default: end of the replay)")
     a.add_argument(
@@ -863,6 +876,7 @@ def cmd_render(args) -> None:
         headed=args.headed,
         swiftshader=args.swiftshader or render.env_swiftshader(),
         accept_license=args.accept_nvidia_license,
+        single_pass=args.single_pass,
     )
     render.run(work, page, opts)
 
@@ -959,6 +973,19 @@ def dispatch(args) -> None:
         child = subprocess.run(cmd)
         if child.returncode:
             raise SystemExit(130 if child.returncode == -2 else child.returncode)
+    elif c == "hold":
+        from . import drive
+
+        work = need_recon(args.source, "viewer/path.json", "viewer/scene.ply", "instances/front/detections.json")
+        dest = WORK / args.name
+        drive.hold(work, dest, Path(args.data).expanduser(), args.frames, args.weights, args.device)
+        install_viewer(dest / "viewer")
+    elif c == "backdrop":
+        from . import backdrop
+
+        work = need_prep(args.name)
+        backdrop.build(work, args.stride, front_only=args.front_only)
+        install_viewer(work / "viewer")
     elif c == "traffic":
         from . import boxtruck
 

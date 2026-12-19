@@ -54,10 +54,19 @@ def build(src: Path, dest: Path, names: tuple[str, ...]) -> None:
         stage = Path(tmp) / "bundle"
         scene = stage / "scene"
         scene.mkdir(parents=True)
-        for name in (*names, "scene.ply", "path.json", "telemetry.json", "collision.json", "road.json", "traffic.json"):
+        for name in (
+            *names,
+            "scene.ply",
+            "path.json",
+            "telemetry.json",
+            "collision.json",
+            "road.json",
+            "traffic.json",
+            "backdrop.json",
+        ):
             if (src / name).is_file():
                 shutil.copyfile(src / name, scene / name)
-        for name in ("vendor", "cams", "road", "traffic"):
+        for name in ("vendor", "cams", "road", "traffic", "backdrop"):
             if (src / name).is_dir():
                 shutil.copytree(src / name, scene / name, ignore=shutil.ignore_patterns(".*"))
         # Always use the built-in car. Private user-installed models and music do not belong in an export.

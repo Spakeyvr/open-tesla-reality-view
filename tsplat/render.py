@@ -69,6 +69,7 @@ class Options:
     headed: bool = False
     swiftshader: bool = False
     accept_license: bool = False
+    single_pass: bool = False
 
 
 # ---- options ---------------------------------------------------------------------------------------
@@ -228,11 +229,12 @@ def _need_playwright():
 
 
 def capture(viewer_dir: Path, frames: Path, opts: Options) -> list[float]:
-    """Serve the viewer, render every frame's splat and overlay layers to PNG. Frames already on
+    """Serve the viewer and capture either both layers or the composited PNG. Frames already on
     disk (same manifest) are skipped, so an interrupted capture resumes. Returns the frame times."""
     sync_playwright = _need_playwright()
-    (frames / "splat").mkdir(parents=True, exist_ok=True)
-    (frames / "overlay").mkdir(parents=True, exist_ok=True)
+    layers = {"full": "RGB"} if opts.single_pass else {"splat": "RGB", "overlay": "RGBA"}
+    for layer in layers:
+        (frames / layer).mkdir(parents=True, exist_ok=True)
     srv = serve.make_server(viewer_dir, 0)
     th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     th.start()
@@ -258,26 +260,31 @@ def capture(viewer_dir: Path, frames: Path, opts: Options) -> list[float]:
             )
             end = float(duration) if opts.end is None else min(opts.end, float(duration))
             times = frame_times(opts.start, end, opts.fps)
-            todo = [
-                i for i in range(len(times)) if not all((frames / d / fname(i)).is_file() for d in ("splat", "overlay"))
-            ]
+            todo = [i for i in range(len(times)) if not all((frames / d / fname(i)).is_file() for d in layers)]
             print(f"capturing {len(todo)}/{len(times)} frames ({opts.cam}, {w}x{h}, {opts.fps:g} fps, "
                   f"t={times[0]:.2f}-{end:.2f} s of {duration:.2f})")  # fmt: skip
             screenshot = False
             t0 = time.perf_counter()
             page.set_default_timeout(READY_TIMEOUT_S * 1000)
             for k, i in enumerate(todo):
-                for layer, mode in (("splat", "RGB"), ("overlay", "RGBA")):
+                for layer, mode in layers.items():
                     url = page.evaluate(_FRAME_JS, {"t": times[i], "layer": layer, "cam": opts.cam})
                     data = base64.b64decode(url.split(",", 1)[1])
-                    if layer == "splat" and k == 0 and _blank(data):
+                    if layer != "overlay" and k == 0 and _blank(data):
                         # WebGL drawing buffer already cleared (no preserveDrawingBuffer): read the
                         # composited canvas instead.
                         print("canvas readback is blank; capturing via element screenshots instead")
                         screenshot = True
                     if screenshot:
                         data = page.locator("canvas").first.screenshot(omit_background=layer == "overlay")
-                    _save(load_png(data, opts.size, mode), frames / layer / fname(i))
+                    target = frames / layer / fname(i)
+                    if opts.single_pass and not screenshot and Image.open(io.BytesIO(data)).size == opts.size:
+                        # The browser already encoded a lossless PNG. Keep the original bytes.
+                        tmp = target.with_suffix(".part")
+                        tmp.write_bytes(data)
+                        tmp.replace(target)
+                    else:
+                        _save(load_png(data, opts.size, mode), target)
                 if k % 30 == 29 or k == len(todo) - 1:
                     rate = (k + 1) / (time.perf_counter() - t0)
                     print(f"  captured {k + 1}/{len(todo)}  ({rate:.1f} frames/s)", flush=True)
@@ -367,14 +374,16 @@ def _fingerprint(viewer_dir: Path, opts: Options) -> dict:
         "features.json",
         "road.json",
         "traffic.json",
+        "backdrop.json",
     ]
     assets = [viewer_dir / name for name in inputs]
-    for folder in ("traffic", "road"):
+    for folder in ("traffic", "road", "backdrop"):
         assets.extend(sorted((viewer_dir / folder).glob("*")))
     extras = {str(p.relative_to(viewer_dir)): hashlib.sha256(p.read_bytes()).hexdigest() for p in assets if p.is_file()}
     return {
         "size": list(opts.size), "aspect": opts.aspect, "cam": opts.cam, "fps": opts.fps,
         "start": opts.start, "end": opts.end,
+        "single_pass": opts.single_pass,
         "viewer": hashlib.sha256(page.read_bytes()).hexdigest() if page.exists() else None,
         "scene": [st.st_size, st.st_mtime_ns] if st else None,
         "assets": extras,
@@ -382,6 +391,8 @@ def _fingerprint(viewer_dir: Path, opts: Options) -> dict:
 
 
 def run(work: Path, viewer_html: bytes, opts: Options) -> Path:
+    if opts.single_pass and opts.enhance != "none":
+        raise SystemExit("--single-pass needs --enhance none because it captures the completed frame")
     viewer_dir = work / "viewer"
     (viewer_dir / "index.html").write_bytes(viewer_html)
     frames = work / "render"
@@ -420,7 +431,11 @@ def run(work: Path, viewer_html: bytes, opts: Options) -> Path:
         timings["enhance"] = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    n = encode(final_frames(base, overlay, raw, opts), opts.out, opts.fps, opts.size)
+    if opts.single_pass:
+        rendered = (np.asarray(Image.open(frames / "full" / fname(i)).convert("RGB")) for i in range(len(times)))
+    else:
+        rendered = final_frames(base, overlay, raw, opts)
+    n = encode(rendered, opts.out, opts.fps, opts.size)
     timings["encode"] = time.perf_counter() - t0
     secs = ", ".join(f"{k} {v:.1f} s" for k, v in timings.items())
     print(f"render: {n} frames ({n / opts.fps:.1f} s at {opts.fps:g} fps) -> {opts.out}  [{secs}]")
@@ -438,7 +453,7 @@ def clean_up(frames: Path, opts: Options) -> None:
         shutil.rmtree(frames, ignore_errors=True)
         print(f"(render cache deleted: {frames})")
         return
-    for d in ("splat", "overlay"):
+    for d in ("splat", "overlay", "full"):
         shutil.rmtree(frames / d, ignore_errors=True)
     kept = sorted(d.name for d in frames.iterdir() if d.is_dir()) if frames.is_dir() else []
     if kept:

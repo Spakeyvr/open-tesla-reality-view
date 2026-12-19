@@ -102,7 +102,9 @@ def test_renderer_invalidates_caches_when_an_input_texture_changes(tmp_path):
     (tmp_path / "road.json").write_text("{}")
     cli.write_viewer_features(tmp_path)
     assert json.loads((tmp_path / "features.json").read_text())["road"]
-    opts = SimpleNamespace(size=(800, 450), aspect="16:9", cam="chase", fps=6, start=2, end=17)
+    opts = render.Options(
+        out=tmp_path / "test.mp4", size=(800, 450), aspect="16:9", cam="chase", fps=6, start=2, end=17
+    )
     key = render._fingerprint(tmp_path, opts)
     tile.write_bytes(b"other")
     assert render._fingerprint(tmp_path, opts) != key

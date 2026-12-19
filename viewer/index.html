@@ -353,7 +353,7 @@ const videos = [];
 {
   const rows = [];
   let half = false;
-  for (const cam of ORDER.filter((c) => path.cams.includes(c))) {
+  for (const cam of ORDER.filter((c) => !RENDER && path.cams.includes(c))) {
     const wide = cam === "front" || cam === "back";
     const d = Object.assign(document.createElement("button"), { className: "cam" + (wide ? " wide" : ""), type: "button", title: `Show the 3D view from the ${cam.replace("_", " ")} camera` });
     d.dataset.cam = cam;
@@ -530,7 +530,7 @@ if (!look) {
 }
 look.adoptCar(carApi.group); // the built-in car, or the user's model if it already finished loading
 window.otrvLook = look; // test hook: quality level, targets
-const replay = (FEATURES?.road || FEATURES?.traffic)
+const replay = (FEATURES?.road || FEATURES?.traffic || FEATURES?.backdrop)
   ? await import("./replay.js").then(m => m.makeReplay(THREE, FEATURES, scene, look, M, UP, camera))
   : null;
 
@@ -598,8 +598,10 @@ const ARC = (() => { // arc-length table of the road point under the front camer
   return { ts, s, pts, len: s[n] };
 })();
 function arcAt(t) { // metres along the path at time t
-  const i = clamp(Math.round(((t - T0) / Math.max(1e-6, T1 - T0)) * (ARC.ts.length - 1)), 0, ARC.ts.length - 1);
-  return ARC.s[i];
+  const end = ARC.ts.length - 1;
+  const u = clamp((t - T0) * end / Math.max(1e-6, T1 - T0), 0, end);
+  const i = Math.min(end - 1, Math.floor(u));
+  return ARC.s[i] + (ARC.s[i + 1] - ARC.s[i]) * (u - i);
 }
 function roadAtDist(d, outP, outF) { // road point + tangent at d metres along the path
   const s = ARC.s, n = s.length - 1;
@@ -2013,7 +2015,8 @@ function loop(now) {
   updateRibbon(clock);
   if (ready && carSettled) look.refreshEnv(car.position, { hide: [ribbon] });
   updateCamera(ps, dt, rdt);
-  replay?.update(clock, ready, false);
+  replay?.update(clock, ready, false, mode === "chase" && !intro && Math.abs(view.yaw) < 0.35
+    ? arcAt(clock) - CHASE.back - CAR.camZ : null);
   car.visible = ready && carSettled && carVisibleFrom(camera);
   ribbon.visible = ready;
   updateKeyLight();
@@ -2096,7 +2099,7 @@ async function renderFrame(t, layer = "full", opts = {}) {
   applyPose(modePose);
   camera.updateMatrixWorld();
   const overlay = layer !== "splat";
-  replay?.update(t, overlay, false);
+  await replay?.update(t, overlay, false, cam === "chase" ? arcAt(t) - CHASE.back - CAR.camZ : null, true);
   car.visible = overlay && carVisibleFrom(camera);
   ribbon.visible = overlay;
   // hide the SparkRenderer mesh itself: hiding only the SplatMesh would still draw the last sorted splats

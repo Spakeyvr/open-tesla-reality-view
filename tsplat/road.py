@@ -103,7 +103,7 @@ def project(xyz, view, cam, mpu):
     border = np.minimum(np.minimum(u, w - 1 - u), np.minimum(v, h - 1 - v))
     valid = (border > 1) & (z > 0.2) & (r2 < 20**2)
     cos2 = np.maximum(z, 0) ** 2 * mpu**2 / (r2 + 0.01)
-    weight = (fx / 800) ** 2 * (20 / (r2 + 2.5)) ** 1.65 * cos2 * np.clip(border / 48, 0, 1)
+    weight = (fx / 800) ** 2 * (27 / (r2 + 20)) ** 1.4 * cos2 * np.clip(border / 85, 0, 1)
     weight *= np.clip((20 - np.sqrt(r2)) / 4, 0, 1)
     return u, v, weight * valid
 
@@ -138,12 +138,19 @@ def fuse(dense: Path, road: Road, views, cams, start, length, half, ppm):
             raise ValueError(f"missing undistorted image or exclusion mask for {view.name}")
         mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
         mask = cv2.erode(mask, np.ones((7, 7), np.uint8))
-        mass *= cv2.remap(mask, mx, my, cv2.INTER_LINEAR) > 245
+        # A hard switch between the six cameras imprints the silhouette of the ego
+        # mask on the asphalt, repeated every few metres. Fade *inside* the valid
+        # region and still require an unmasked pixel at full image resolution.
+        valid = cv2.remap(mask, mx, my, cv2.INTER_LINEAR) > 245
+        small = cv2.resize(mask, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        edge = cv2.distanceTransform((small > 245).astype("uint8"), cv2.DIST_L2, 3)
+        feather = cv2.remap(edge, (mx - 1.5) / 4, (my - 1.5) / 4, cv2.INTER_LINEAR)
+        mass *= valid * np.clip(feather / 18, 0, 1)
         if not np.any(mass):
             continue
         # The rear lens is particularly wide. Use it mainly to fill blind spots.
         if view.name.startswith("back/"):
-            mass *= 0.36
+            mass *= 0.20
         rgb = cv2.remap(im, mx, my, cv2.INTER_LINEAR)
         surface[y0:y1, x0:x1] += rgb * mass[:, :, None]
         weights[y0:y1, x0:x1] += mass
@@ -154,7 +161,7 @@ def fuse(dense: Path, road: Road, views, cams, start, length, half, ppm):
     d = abs((np.arange(width) + 0.5) / ppm - half)
     s = start + (np.arange(height) + 0.5) / ppm
     edge = np.clip((half - d) / 2.8, 0, 1)[None, :] * np.clip(np.minimum(s + 6, road.length + 6 - s) / 4, 0, 1)[:, None]
-    alpha = np.clip(weights * 10, 0, 1) * edge**2 * (3 - 2 * edge)
+    alpha = np.clip(weights * 32, 0, 1) * edge**2 * (3 - 2 * edge)
     rgba = np.dstack((surface[:, :, ::-1], 255 * alpha)).clip(0, 255).astype(np.uint8)
     return Image.fromarray(rgba), n, float((alpha[:, abs(d) < 2] > 0.8).mean())
 

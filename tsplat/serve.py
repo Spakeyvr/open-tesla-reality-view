@@ -77,6 +77,7 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 64  # Simultaneous video seeks and camera texture prefetches.
     daemon_threads = True  # a stalled <video> connection must not block shutdown
     allow_reuse_address = True
 

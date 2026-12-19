@@ -11,7 +11,7 @@ Use the repository root as the working directory. This example uses Python 3.12,
 1. Install the extras, [Brush 0.3.0](https://github.com/ArthurBrussee/brush/releases/tag/v0.3.0) and Chromium.
 
 ```sh
-uv sync --frozen --extra rig --extra movers --extra render --python 3.12
+uv sync --frozen --extra rig --extra movers --extra render --extra quality --python 3.12
 source .venv/bin/activate
 otrv setup-brush
 playwright install chromium
@@ -39,6 +39,7 @@ otrv calibrate turn --threads 8
 ```sh
 otrv recon turn --skip-sfm --steps 6000 --max-splats 480000 --sky ignore --checkpoint-steps 500
 otrv surface turn
+otrv backdrop turn
 otrv traffic turn --truck examples/hw4-turn.json
 otrv bench turn
 otrv view turn
@@ -47,7 +48,7 @@ otrv view turn
 5. Export the video or save an independent replay folder. Stop the viewer with Ctrl+C before using the same terminal.
 
 ```sh
-otrv render turn --cam chase --fps 36 --size 1920x1080 --start 2 --end 17 --out work/turn.mp4
+otrv render turn --single-pass --cam chase --fps 36 --size 1920x1080 --start 2 --end 17 --out work/turn.mp4
 otrv compare turn --video work/turn.mp4 --data data/hw4 --start 2 --out work/compare.mp4
 otrv bundle turn --out "work/HW4 Replay"
 ```
@@ -55,6 +56,21 @@ otrv bundle turn --out "work/HW4 Replay"
 The bundle includes the six source previews and vehicle telemetry. It serves only on the local loopback interface. On a Mac, double-click **Open Replay.command**. It uses the built-in car and excludes custom car models, music, and the raw training scene.
 
 For straight sections where the camera mounts are hard to estimate, use `otrv calibrate another-run --fixed-rig work/turn/calibration.json`. This keeps the original mounts and lens distortion fixed and scales the focal length and principal point to the working resolution. Reuse a calibration only for the same camera setup.
+
+## Optional detail and longer stops
+
+`otrv backdrop` uses the quality extra and [Depth Anything V2 Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf). It fits relative depths to the calibrated landmarks, projects masked camera textures onto distant surfaces and fades out uncertain areas. It leaves out moving objects and sky. Fast changes in viewpoint can still cause texture shimmer. Open the viewer with `?detail=0` to compare against the splat alone behind the road and traffic. Use `--stride 2` or `--front-only` for a smaller bundle. Each depth estimate is made independently and the splat count stays unchanged.
+
+`--single-pass` captures the final WebGL frame as a lossless PNG before encoding. Leave it off for separate layers or generative enhancement. Frame caches distinguish the two capture modes.
+
+When the end of a scene is stationary, the following command builds a separate playback run with the recorded traffic, all six camera previews and the telemetry from the stop. In this example the approach begins at second 32 and lasts 17.5 seconds. The extension covers the next 829 recorded frames. Counts are specific to this sample.
+
+```sh
+otrv hold approach --name stopped --data data/hw4 --frames 829 --weights /path/to/yolo26x-seg.pt --device mps
+otrv view stopped
+```
+
+The extension checks the source sequence, recorded speed and heading. It reuses only the last solved pose. Vehicle observations remain separate across recording gaps. The original run is preserved. Use that original run for additional training.
 
 ## What the importer checks
 

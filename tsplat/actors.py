@@ -33,6 +33,7 @@ class Hit:
     ray: np.ndarray
     size: np.ndarray
     distance: float
+    foot_height: float | None = None
 
 
 def lift(im, idx, objs, road, lead=None):
@@ -123,6 +124,7 @@ def lift(im, idx, objs, road, lead=None):
                 direction[j],
                 wh,
                 float(distance[j]),
+                float(foot[j] * vh[j]),
             )
         )
     return out
@@ -147,10 +149,13 @@ def assignment(track: list[Hit], hit: Hit, mpu: float, fps: float) -> float:
     return shift / relax + 0.50 * ratio + 0.27 * residual / (2 + hit.distance * 0.12) + 0.13 * (dt - 1)
 
 
-def link(batches, mpu, fps):
+def link(batches, mpu, fps, breaks=()):
     active = []
     ended = []
     for idx, hits in enumerate(batches):
+        if idx in breaks:
+            ended.extend(active)
+            active = []
         remain = []
         for track in active:
             (remain if idx - track[-1].i <= max(2, round(fps * 0.55)) else ended).append(track)
@@ -220,18 +225,47 @@ class Atlas:
         return rect
 
 
+def consistent_size(track, road):
+    """Fit one physical height per track, including the side views of long trucks.
+
+    An articulated truck seen at an angle can have the aspect ratio of a pickup.
+    The estimated height at the road intersection helps to disambiguate them.
+    Use a single scale for the sequence to avoid a range jump when the class or
+    apparent aspect changes. Limit the effect of distant or occluded wheel contacts.
+    """
+    sizes = np.asarray([h.size for h in track])
+    prior = float(np.median(sizes[:, 1]))
+    ground = [h.foot_height for h in track if h.foot_height is not None and h.pixels[1] > 28]
+    height = prior
+    if len(ground) >= 3:
+        measured = float(np.median(ground))
+        heavy = sum(h.obj["class"] in ("truck", "bus") for h in track) > len(track) / 2
+        if heavy and measured > 3.5:
+            height = float(np.clip(measured, 3.5, 3.95))
+        else:
+            height += 0.4 * np.clip(measured - prior, -0.3, 0.35)
+    factor = np.clip(height / np.maximum(sizes[:, 1], 0.5), 0.55, 2.45)
+    points = np.array([h.pos for h in track])
+    rays = np.array([h.ray for h in track])
+    shift = (factor - 1) * np.array([h.distance for h in track]) / road.mpu
+    points += rays * shift[:, None]
+    s, d, _ = road.local(points)
+    points += np.outer((road.xyz(s, np.clip(d, -8, 8)) - points) @ road.up, road.up)
+    sizes *= factor[:, None]
+    sizes[:, 1] = height
+    return points, sizes
+
+
 def anchored(track, road: Road, atlas: Atlas, work: Path):
     """Smooth motion and retain multiple photographs only when the viewing angle changes enough."""
     min_height = 22 if track[0].cam == "front" else 29
     if len(track) < 4 or max(h.pixels[1] for h in track) < min_height or max(h.obj["score"] for h in track) < 0.65:
         return None
-    positions = smooth([h.pos for h in track])
-    wh = smooth([h.size for h in track])
-    wh[:, 1] = np.median(wh[:, 1])
-    if (
-        np.max(np.linalg.norm(np.diff(positions, axis=0), axis=1) * road.mpu / np.diff([road.t[h.i] for h in track]))
-        > 44
-    ):
+    points, sizes = consistent_size(track, road)
+    positions = smooth(points)
+    wh = smooth(sizes)
+    speed = np.linalg.norm(np.diff(positions, axis=0), axis=1) * road.mpu / np.diff([road.t[h.i] for h in track])
+    if np.quantile(speed, 0.9) > 46 or np.max(speed) > 70:
         return None
     # Suppress range wobble on parked traffic observed moving past the cameras.
     if np.max(np.linalg.norm(positions - np.median(positions, axis=0), axis=1)) * road.mpu < 1.8:
@@ -282,18 +316,27 @@ def fit(work: Path, keep_truck: bool = True):
     leader = {round(a["t"] * meta["fps"]): np.array(a["p"]) for v in tracks for a in v["frames"]}
     atlas = Atlas(viewer)
     all_tracks = []
+    breaks = set()
+    if meta.get("holdFrom"):
+        from .hw4 import CLOCK
+
+        source = json.loads((work / CLOCK).read_text())
+        seq = np.array([r["seq"] for r in source["frames"][:: source["step"]]])
+        # Do not estimate vehicle movement across a pause in the recording.
+        breaks = set(np.flatnonzero(np.diff(seq) > source["step"]) + 1)
     for cam in meta["cams"]:
         dets = json.loads((work / f"instances/{cam}/detections.json").read_text())
         batches = []
         for idx in range(len(road.t)):
-            im = model.find_image_with_name(f"{cam}/{idx:05d}.jpg")
+            pose = min(idx, meta.get("holdFrom", len(road.t)) - 1)
+            im = model.find_image_with_name(f"{cam}/{pose:05d}.jpg")
             lead = None
             if idx in leader and cam == "front":
                 pt = leader[idx] + 1.8 * road.up / road.mpu
                 lead = im.camera.img_from_cam(im.cam_from_world() * pt)
             hits = lift(im, idx, dets[f"{idx:05d}"], road, lead)
             batches.append(hits)
-        all_tracks.extend(link(batches, road.mpu, meta["fps"]))
+        all_tracks.extend(link(batches, road.mpu, meta["fps"], breaks))
     # Prefer strong long tracks when two cameras see the same road user.
     taken = {}
     for track in sorted(all_tracks, key=lambda tr: -sum(h.obj["score"] for h in tr)):
@@ -313,3 +356,11 @@ def fit(work: Path, keep_truck: bool = True):
         f"{len(tracks)} tracks, {sum(len(t['frames']) for t in tracks)} observations, {len(atlas.pages)} texture sheets"
     )
     return tracks
+
+
+if __name__ == "__main__":
+    import signal
+    import sys
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    fit(Path(sys.argv[1]), keep_truck=False)

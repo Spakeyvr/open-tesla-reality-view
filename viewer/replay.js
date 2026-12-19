@@ -4,7 +4,10 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
   const surface = new THREE.Group();
   scene.add(surface);
   const texture = async (url) => {
-    const map = await loader.loadAsync(url);
+    const map = await loader.loadAsync(url).catch(async () => {
+      try { return await loader.loadAsync(url); }
+      catch { throw new Error("Cannot read camera texture " + url); }
+    });
     map.colorSpace = THREE.SRGBColorSpace;
     map.anisotropy = 4;
     return map;
@@ -35,6 +38,8 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
     }));
     look.adoptOverlay(surface);
   }
+  const backdrop = features?.backdrop && new URLSearchParams(location.search).get("detail") !== "0"
+    ? await makeBackdrop(THREE, scene, look, texture) : null;
   const vehicles = [];
   if (features?.traffic) {
     const data = await fetch("traffic.json").then(r => r.json());
@@ -54,7 +59,7 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
   }
   const matrix = new THREE.Matrix4(), forward = new THREE.Vector3(), left = new THREE.Vector3();
   return {
-    update(t, show, driving) {
+    update(t, show, driving, distance = null, wait = false) {
       surface.visible = show;
       for (const { body, frames, photo } of vehicles) {
         body.visible = show && !driving && t >= frames[0].t && t <= frames.at(-1).t;
@@ -76,7 +81,100 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
         forward.crossVectors(left, up).normalize();
         body.quaternion.setFromRotationMatrix(matrix.makeBasis(left, up, forward));
       }
+      return backdrop?.(show && !driving ? distance : null, wait);
     },
+  };
+}
+
+// Each incoming texture has a metric depth grid and a calibrated pinhole pose.
+// Construct a surface in the scene's world coordinates, not a screen-aligned image.
+function depthMesh(T, frame, map) {
+  const [cols, rows] = frame.dims, [x0, y0, x1, y1] = frame.frustum;
+  const r = frame.R, c = frame.c, z = atob(frame.depth);
+  const xyz = [], uv = [], faces = [];
+  for (let i = 0; i < rows; ++i) for (let j = 0; j < cols; ++j) {
+    const k = i * cols + j, u = j / (cols - 1), v = i / (rows - 1);
+    const d = (z.charCodeAt(2 * k) + 256 * z.charCodeAt(2 * k + 1)) / 100;
+    const x = x0 + u * (x1 - x0), y = y0 + v * (y1 - y0);
+    for (let a = 0; a < 3; ++a) xyz.push(c[a] + d * (x * r[a] + y * r[3 + a] + r[6 + a]));
+    uv.push(u, 1 - v);
+    if (i + 1 < rows && j + 1 < cols)
+      faces.push(k, k + cols, k + 1, k + 1, k + cols, k + cols + 1);
+  }
+  const geometry = new T.BufferGeometry();
+  geometry.setAttribute("position", new T.Float32BufferAttribute(xyz, 3));
+  geometry.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+  geometry.setIndex(faces);
+  geometry.computeVertexNormals();
+  const material = new T.MeshBasicMaterial({ map, transparent: true, depthWrite: false,
+    toneMapped: false, side: T.DoubleSide });
+  material.forceSinglePass = true;
+  const mesh = new T.Mesh(geometry, material);
+  mesh.visible = false;
+  return mesh;
+}
+
+async function makeBackdrop(T, scene, look, texture) {
+  const sources = Object.values(await fetch("backdrop.json").then(r => r.json())).filter(x => x.length);
+  const loaded = new Map(), pending = new Map();
+  let needed = new Set();
+  function load(frame) {
+    if (loaded.has(frame)) return;
+    if (!pending.has(frame)) pending.set(frame, texture(frame.map).then(map => {
+      if (!needed.has(frame)) { map.dispose(); return; }
+      const mesh = depthMesh(T, frame, map);
+      look.adoptOverlay(mesh);
+      scene.add(mesh);
+      loaded.set(frame, mesh);
+    }).finally(() => pending.delete(frame)));
+    return pending.get(frame);
+  }
+  return (distance, wait) => {
+    const pairs = [];
+    needed = new Set();
+    if (distance !== null) for (const frames of sources) {
+      let a = 0, b = frames.length - 1;
+      while (a + 1 < b) {
+        const mid = (a + b) >> 1;
+        if (frames[mid].s <= distance) a = mid;
+        else b = mid;
+      }
+      const u = Math.min(1, Math.max(0, (distance - frames[a].s) / Math.max(1e-5, frames[b].s - frames[a].s)));
+      // Suppress a view far outside the portion supported by image matches.
+      const gap = Math.min(Math.abs(distance - frames[a].s), Math.abs(distance - frames[b].s));
+      const alpha = 0.95 * Math.max(0, Math.min(1, (20 - gap) / 10));
+      pairs.push([frames[a], frames[b], u, alpha]);
+      for (let k = Math.max(0, a - 1); k <= Math.min(frames.length - 1, b + 2); k++) needed.add(frames[k]);
+    }
+    for (const [frame, mesh] of loaded) {
+      mesh.visible = false;
+      if (needed.has(frame)) continue;
+      loaded.delete(frame);
+      scene.remove(mesh);
+      mesh.material.map.dispose();
+      mesh.material.dispose();
+      mesh.geometry.dispose();
+    }
+    const draw = () => {
+      for (const [a, b, u, alpha] of pairs) {
+        const prev = loaded.get(a), next = loaded.get(b);
+        const w = next && prev && prev !== next ? alpha * u : 0;
+        if (prev) {
+          prev.visible = true;
+          prev.renderOrder = -40;
+          prev.material.opacity = (alpha - w) / (1 - w);
+        }
+        if (next && next !== prev) {
+          next.visible = true;
+          next.renderOrder = -39;
+          next.material.opacity = prev ? w : alpha;
+        }
+      }
+    };
+    const loading = Array.from(needed, load).filter(Boolean);
+    if (wait && loading.length) return Promise.all(loading).then(draw);
+    if (loading.length) Promise.all(loading).catch(e => console.warn("Camera texture unavailable", e));
+    draw();
   };
 }
 
