@@ -1,5 +1,5 @@
 // Optional layers built from the same camera exposures as the splat.
-export async function makeReplay(THREE, features, scene, look, M, up) {
+export async function makeReplay(THREE, features, scene, look, M, up, camera) {
   const loader = new THREE.TextureLoader();
   const surface = new THREE.Group();
   scene.add(surface);
@@ -38,14 +38,17 @@ export async function makeReplay(THREE, features, scene, look, M, up) {
   const vehicles = [];
   if (features?.traffic) {
     const data = await fetch("traffic.json").then(r => r.json());
+    const sheets = await Promise.all((data.pages ?? []).map(texture));
     for (const track of data.tracks) {
-      if (track.kind !== "boxTruck") continue;
-      const body = await boxTruck(THREE, track, texture);
+      if (track.frames?.length < 2) continue;
+      const photo = track.kind === "cutout";
+      if (!photo && track.kind !== "boxTruck") continue;
+      const body = photo ? roadUser(THREE, sheets, data.sheet) : await boxTruck(THREE, track, texture);
       body.scale.setScalar(M);
       look.adoptOverlay(body);
       scene.add(body);
-      vehicles.push({ body, frames: track.frames.map(a => ({
-        t: a.t, p: new THREE.Vector3(...a.p), f: new THREE.Vector3(...a.f),
+      vehicles.push({ body, photo, frames: track.frames.map(a => ({
+        ...a, p: new THREE.Vector3(...a.p), f: photo ? null : new THREE.Vector3(...a.f),
       })) });
     }
   }
@@ -53,7 +56,7 @@ export async function makeReplay(THREE, features, scene, look, M, up) {
   return {
     update(t, show, driving) {
       surface.visible = show;
-      for (const { body, frames } of vehicles) {
+      for (const { body, frames, photo } of vehicles) {
         body.visible = show && !driving && t >= frames[0].t && t <= frames.at(-1).t;
         if (!body.visible) continue;
         let lo = 1, hi = frames.length - 1;
@@ -64,7 +67,11 @@ export async function makeReplay(THREE, features, scene, look, M, up) {
         }
         const a = frames[lo - 1], b = frames[lo], k = (t - a.t) / (b.t - a.t);
         body.position.lerpVectors(a.p, b.p, k);
-        forward.lerpVectors(a.f, b.f, k).normalize();
+        if (photo) {
+          forward.subVectors(camera.position, body.position);
+          const fade = Math.min(1, (t - frames[0].t) * 5 + (frames[0].t === 0 ? 1 : 0), (frames.at(-1).t - t) * 5);
+          body.userData.blend(a, b, k, fade);
+        } else forward.lerpVectors(a.f, b.f, k).normalize();
         left.crossVectors(up, forward).normalize();
         forward.crossVectors(left, up).normalize();
         body.quaternion.setFromRotationMatrix(matrix.makeBasis(left, up, forward));
@@ -89,6 +96,40 @@ function contact(T, root, width, length, z) {
   shadow.position.set(0, 0.02, z);
   shadow.renderOrder = -5;
   root.add(shadow);
+  return shadow;
+}
+
+// Visible surfaces only. A view-dependent photograph is rooted on the fitted road,
+// with an elliptical contact shadow. These are deliberately separate from the 3D truck.
+function roadUser(T, sheets, pixels) {
+  const root = new T.Group();
+  const geometry = new T.PlaneGeometry(1, 1);
+  geometry.translate(0, 0.5, 0);
+  const material = new T.MeshBasicMaterial({ map: sheets[0], toneMapped: false,
+    transparent: true, depthWrite: true, alphaTest: 0.2 });
+  const image = new T.Mesh(geometry, material);
+  image.renderOrder = 0;
+  root.add(image);
+  const shadow = contact(T, root, 1, 1, 0);
+  let prev = null;
+  root.userData.blend = (a, b, k, opacity) => {
+    const rect = k < 0.5 ? a.rect : b.rect;
+    if (rect !== prev) {
+      const [sheet, x, y, w, h] = rect;
+      const l = x / pixels, r = (x + w) / pixels, t = 1 - y / pixels, bot = 1 - (y + h) / pixels;
+      material.map = sheets[sheet];
+      geometry.attributes.uv.array.set([l,t, r,t, l,bot, r,bot]);
+      geometry.attributes.uv.needsUpdate = true;
+      prev = rect;
+    }
+    const width = a.size[0] + (b.size[0] - a.size[0]) * k;
+    const height = a.size[1] + (b.size[1] - a.size[1]) * k;
+    image.scale.set(width, height, 1);
+    shadow.scale.set(width, Math.min(2.4, width * 0.65), 1);
+    shadow.material.opacity = opacity * 0.82;
+    material.opacity = opacity;
+  };
+  return root;
 }
 
 async function boxTruck(T, track, texture) {

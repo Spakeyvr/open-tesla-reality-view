@@ -23,14 +23,23 @@ START = {
 }
 
 
-def initialize_lens(c, name: str) -> None:
+def initialize_lens(c, name: str, fixed=None) -> None:
+    if fixed:
+        lens = fixed[name]
+        w, h = lens["size"]
+        if lens["model"] != "RADIAL_FISHEYE" or abs(c.width / w - c.height / h) > 0.003:
+            raise SystemExit(f"{name} must have the same aspect ratio and lens model as the reference")
+        f, cx, cy, k1, k2 = lens["params"]
+        c.params = np.array([f * c.width / w, cx * c.width / w, cy * c.height / h, k1, k2])
+        c.has_prior_focal_length = True
+        return
     f, k1, k2 = START[name][-3:]
     cx, cy = (0.507, 0.506) if name == "back" else (0.5, 0.5)
     c.params = np.array([f * c.width, cx * c.width, cy * c.height, k1, k2])
     c.has_prior_focal_length = True
 
 
-def features(pc, work: Path, threads: int) -> None:
+def features(pc, work: Path, threads: int, fixed=None) -> None:
     db = work / "colmap.db"
     if db.exists():
         raise SystemExit(f"{db} already exists. Use --reuse-matches or prepare a fresh run.")
@@ -48,7 +57,7 @@ def features(pc, work: Path, threads: int) -> None:
         pc.apply_rig_config(pc.read_rig_config(work / "rig_config.json"), con)
         names = {im.camera_id: im.name.split("/")[0] for im in con.read_all_images()}
         for c in con.read_all_cameras():
-            initialize_lens(c, names[c.camera_id])
+            initialize_lens(c, names[c.camera_id], fixed)
             con.update_camera(c)
     pc.match_image_pairs(
         db,
@@ -64,7 +73,7 @@ def camera_to_vehicle(name: str) -> tuple[np.ndarray, np.ndarray]:
     return Rotation.from_euler("YXZ", [yaw, -pitch, roll], degrees=True).as_matrix(), np.array(xyz)
 
 
-def seed(pc, db: Path, clock: dict):
+def seed(pc, db: Path, clock: dict, fixed=None):
     """Build a COLMAP rig whose reference sensor is the front camera. Pose convention
     is world-to-camera in OpenCV axes. Clock positions refer to the rear axle."""
     samples = clock["frames"][:: clock["step"]]
@@ -87,11 +96,16 @@ def seed(pc, db: Path, clock: dict):
     for cam in cameras:
         if cam.sensor_id == rig.ref_sensor_id:
             continue
-        orient, xyz = camera_to_vehicle(names[cam.camera_id])
+        name = names[cam.camera_id]
+        if fixed:
+            orient = front @ np.array(fixed[name]["camera_to_front"])
+            xyz = origin + front @ np.array(fixed[name]["centre_relative_to_front_m"])
+        else:
+            orient, xyz = camera_to_vehicle(name)
         rel = pc.Rigid3d(pc.Rotation3d(orient.T @ front), orient.T @ (origin - xyz))
         rig.set_sensor_from_rig(cam.sensor_id, rel)
     for cam in cameras:
-        initialize_lens(cam, names[cam.camera_id])
+        initialize_lens(cam, names[cam.camera_id], fixed)
         result.add_camera(cam)
     result.add_rig(rig)
     offset = np.array([samples[0]["x"], 0, samples[0]["z"]])
@@ -112,7 +126,18 @@ def seed(pc, db: Path, clock: dict):
     return result
 
 
-def refine(pc, model, prior, threads: int, loss: float, sigma: float, *, fixed_sensors: bool, principal: bool):
+def refine(
+    pc,
+    model,
+    prior,
+    threads: int,
+    loss: float,
+    sigma: float,
+    *,
+    fixed_sensors: bool,
+    principal: bool,
+    fixed_lens: bool = False,
+):
     """Use a soft planar trajectory constraint to limit scale drift in a forward drive.
     Vertical motion is less certain (slopes, suspension), so reserve it more freedom.
     Sigma is a tuning weight, not measured sensor accuracy."""
@@ -120,6 +145,8 @@ def refine(pc, model, prior, threads: int, loss: float, sigma: float, *, fixed_s
     opts = pc.BundleAdjustmentOptions()
     opts.refine_sensor_from_rig = not fixed_sensors
     opts.refine_principal_point = principal
+    opts.refine_focal_length = not fixed_lens
+    opts.refine_extra_params = not fixed_lens
     opts.ceres.loss_function_type = pc.LossFunctionType.CAUCHY
     opts.ceres.loss_function_scale = loss
     opts.ceres.solver_options.max_num_iterations = 35
@@ -146,13 +173,13 @@ def refine(pc, model, prior, threads: int, loss: float, sigma: float, *, fixed_s
         raise SystemExit("the rig solve diverged. Choose a textured window containing a turn")
 
 
-def triangulate(pc, work: Path, threads: int):
+def triangulate(pc, work: Path, threads: int, fixed=None):
     db = work / "colmap.db"
     if not db.is_file() or not (work / "matched.json").exists():
         raise SystemExit("missing completed feature matches")
     clock = json.loads((work / hw4.CLOCK).read_text())
-    model = seed(pc, db, clock)
-    prior = seed(pc, db, clock)
+    model = seed(pc, db, clock, fixed)
+    prior = seed(pc, db, clock, fixed)
     out = work / "sparse" / "0"
     out.mkdir(exist_ok=True, parents=True)
     opt = pc.IncrementalPipelineOptions(num_threads=threads, random_seed=42)
@@ -162,13 +189,27 @@ def triangulate(pc, work: Path, threads: int):
     opt.mapper.filter_max_reproj_error = 9.0
     opt.ba_global_max_refinements = 1
     opt.ba_refine_sensor_from_rig = False
+    if fixed:
+        opt.ba_refine_focal_length = False
+        opt.ba_refine_principal_point = False
+        opt.ba_refine_extra_params = False
     opt.ba_global_max_num_iterations = 10
     model = pc.triangulate_points(model, db, work / "images", out, options=opt)
     print("Initial triangulation", model.summary(), flush=True)
     if model.num_points3D() < 100:
         raise SystemExit("too few static matches triangulated. Use a longer, moving segment with a turn.")
     for i, (loss, thresh, sigma) in enumerate([(3.0, 6.0, 0.12), (2.0, 4.0, 0.08), (1.5, 2.5, 0.045)]):
-        refine(pc, model, prior, threads, loss, sigma, fixed_sensors=i == 0, principal=i == 2)
+        refine(
+            pc,
+            model,
+            prior,
+            threads,
+            loss,
+            sigma,
+            fixed_sensors=i == 0 or bool(fixed),
+            principal=i == 2 and not fixed,
+            fixed_lens=bool(fixed),
+        )
         om = pc.ObservationManager(model)
         om.filter_all_points3D(thresh, 1.2)
         model.update_point_3d_errors()
@@ -249,7 +290,7 @@ def diagnostics(model, clock: dict) -> dict:
     }
 
 
-def solve(work: Path, threads: int, reuse: bool, sparse_only: bool) -> None:
+def solve(work: Path, threads: int, reuse: bool, sparse_only: bool, reference: Path | None = None) -> None:
     import time
 
     from . import recon
@@ -262,11 +303,23 @@ def solve(work: Path, threads: int, reuse: bool, sparse_only: bool) -> None:
         import pycolmap as pc
     except ImportError as e:
         raise SystemExit("calibrate requires the rig extra (uv sync --extra rig)") from e
+    fixed = None
+    if reference:
+        fixed = json.loads(reference.read_text()).get("cameras")
+        if not fixed or set(fixed) != set(START):
+            raise SystemExit("use a complete six-camera calibration.json from the same drive")
     t0 = time.perf_counter()
     if not reuse:
-        features(pc, work, threads)
-    model = triangulate(pc, work, threads)
+        if fixed:
+            from . import prep
+
+            # With known camera transforms, use a smaller matching neighborhood.
+            meta = json.loads((work / "meta.json").read_text())
+            prep.write_pairs(work, meta["cams"], same_k=2, cross_k=3, fps=meta["fps"])
+        features(pc, work, threads, fixed)
+    model = triangulate(pc, work, threads, fixed)
     report = diagnostics(model, json.loads((work / hw4.CLOCK).read_text()))
+    report["fixedRig"] = bool(fixed)
     (work / "calibration.json").write_text(json.dumps(report, indent=2, allow_nan=False))
     timing = {"sfm": time.perf_counter() - t0}
     print(
@@ -290,4 +343,5 @@ if __name__ == "__main__":
     import sys
 
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    solve(Path(sys.argv[1]), int(sys.argv[2]), "--reuse-matches" in sys.argv, "--sparse-only" in sys.argv)
+    ref = Path(sys.argv[sys.argv.index("--fixed-rig") + 1]) if "--fixed-rig" in sys.argv else None
+    solve(Path(sys.argv[1]), int(sys.argv[2]), "--reuse-matches" in sys.argv, "--sparse-only" in sys.argv, ref)

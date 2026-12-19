@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tsplat import __main__ as cli
-from tsplat import boxtruck, bundle, hw4, render, road
+from tsplat import actors, boxtruck, bundle, compare, hw4, render, rig, road
 
 
 def straight(points=()):
@@ -132,3 +132,50 @@ def test_bundle_uses_only_viewer_files_and_never_clobbers(tmp_path):
     compile((dest / "replay.py").read_text(), "replay.py", "exec")
     with pytest.raises(SystemExit, match="already exists"):
         bundle.build(src, dest, ("index.html",))
+
+
+def test_tracking_separates_crossing_detections_and_survives_a_missing_frame():
+    def hit(i, x, name):
+        return actors.Hit(
+            i,
+            "front",
+            {"class": name},
+            np.array([x, 120.0]),
+            np.array([35.0, 24.0]),
+            np.array([x / 20, 0.0, 16.0]),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([2.0, 1.8]),
+            16.0,
+        )
+
+    batches = []
+    for i in range(10):
+        pair = [hit(i, 100 + i * 10, "car"), hit(i, 190 - i * 10, "truck")]
+        if i == 3:
+            pair.pop()
+        batches.append(pair if i % 2 else pair[::-1])
+    tracks = actors.link(batches, 1, 6)
+    assert sorted(map(len, tracks)) == [9, 10]
+    for track in tracks:
+        assert len({h.obj["class"] for h in track}) == 1
+
+
+def test_fixed_rig_rescales_only_pixel_parameters():
+    fixed = {"front": {"size": [1152, 746], "params": [1440, 576, 373, -0.11, 0.03], "model": "RADIAL_FISHEYE"}}
+    small = SimpleNamespace(width=960, height=622)
+    rig.initialize_lens(small, "front", fixed)
+    np.testing.assert_allclose(small.params, [1200, 480, 311, -0.11, 0.03])
+    assert small.has_prior_focal_length
+    with pytest.raises(SystemExit, match="aspect"):
+        rig.initialize_lens(SimpleNamespace(width=960, height=512), "front", fixed)
+
+
+def test_comparison_uses_rgb_and_equal_panel_sizes():
+    pytest.importorskip("cv2")
+    bgr = np.zeros((80, 120, 3), np.uint8)
+    bgr[:, :, 2] = 255
+    draw = compare.layout(36, 15)
+    frame = draw(bgr, bgr, 0, 10)
+    assert tuple(frame.shape[:2]) == compare.SIZE[::-1]
+    np.testing.assert_array_equal(frame[500, 1000], [255, 0, 0])
+    np.testing.assert_array_equal(frame[500, 2000], [255, 0, 0])

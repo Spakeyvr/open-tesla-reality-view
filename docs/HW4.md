@@ -2,7 +2,7 @@
 
 The first target is a 15-second chase view of a left turn on a wet road. It uses only a synchronized dashcam export, its embedded telemetry and locally downloaded software and model weights. All input footage and generated assets stay on disk.
 
-The output includes a static 3D Gaussian scene, an estimated road surface, the camera car, and a tracked vehicle. The blue strip shows the path the car actually drove. The fitted geometry is approximate. Use it for offline replay only.
+The output includes a static 3D Gaussian scene, an estimated road surface, the camera car, and tracked vehicles. The blue strip shows the path the car actually drove. The fitted geometry is approximate. Use it for offline replay only.
 
 ## Reproduce the turn
 
@@ -48,10 +48,13 @@ otrv view turn
 
 ```sh
 otrv render turn --cam chase --fps 36 --size 1920x1080 --start 2 --end 17 --out work/turn.mp4
+otrv compare turn --video work/turn.mp4 --data data/hw4 --start 2 --out work/compare.mp4
 otrv bundle turn --out "work/HW4 Replay"
 ```
 
 The bundle includes the six source previews and vehicle telemetry. It serves only on the local loopback interface. On a Mac, double-click **Open Replay.command**. It uses the built-in car and excludes custom car models, music, and the raw training scene.
+
+For straight sections where the camera mounts are hard to estimate, use `otrv calibrate another-run --fixed-rig work/turn/calibration.json`. This keeps the original mounts and lens distortion fixed and scales the focal length and principal point to the working resolution. Reuse a calibration only for the same camera setup.
 
 ## What the importer checks
 
@@ -61,6 +64,12 @@ The bundle includes the six source previews and vehicle telemetry. It serves onl
 - `examples/hw4-turn.json` contains a conservative boundary for the edited bottom of the rear recording and two manually identified truck panels at 6 Hz. Other recordings need their own annotations. For an original rear recording without an edited region, omit `--rear-exclusion`. A full-resolution white-on-black exclusion PNG also works.
 - `work/turn/exposures.csv` maps each sample to an original frame and timestamp. `work/turn/calibration.json` contains the estimated camera poses and image support. The solver uses approximate camera positions, integrated speed and relative heading as priors. An image needs at least 15 matched landmarks to count as supported in that report.
 - The road uses masked camera pixels projected onto a surface fitted to static landmarks. It blends earlier and later exposures. Near the ends of the drive and around occlusions some pavement will be absent or blurred. The truck has measured image textures and assumed physical dimensions. Its trajectory is a fitted motion estimate. The example does not recover every person or vehicle.
+
+## Traffic and comparison
+
+The optional `--truck` annotation fits the box truck as a moving 3D object. The standard `otrv traffic turn` command works without annotations. It places masked photographs of road users along estimated 3D tracks. These have limited viewing angles. They can disappear under occlusion, split into multiple tracks when cameras change, or drift on sloped roads. For a version with just the fitted truck, pass both `--truck examples/hw4-turn.json` and `--truck-only`.
+
+The comparison command reads the source frame number from the drive clock and pairs each frame with the chase export. Use the export's exact start time and original frame rate. Both panels are centre-cropped to a common shape and display the recorded speed.
 
 ## Recovery
 

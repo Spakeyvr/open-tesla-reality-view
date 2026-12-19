@@ -352,6 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--threads", type=int, default=8, help="CPU worker threads")
     a.add_argument("--reuse-matches", action="store_true", help="reuse completed feature matches for this run")
     a.add_argument("--sparse-only", action="store_true", help="stop before preparing training images")
+    a.add_argument("--fixed-rig", type=Path, help="lock the lens and mount parameters from another calibration.json")
 
     a = cmd("surface", "fuse visible lane markings and pavement into a 3D road mesh")
     a.add_argument("name", help="segmented and calibrated run")
@@ -360,7 +361,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     a = cmd("traffic", "fit moving vehicles to the calibrated images")
     a.add_argument("name", help="segmented and calibrated run")
-    a.add_argument("--truck", type=Path, required=True, help="reference quadrilaterals and estimated dimensions JSON")
+    a.add_argument("--truck", type=Path, help="fit an annotated box truck using the reference JSON")
+    a.add_argument("--truck-only", action="store_true", help="omit the other estimated traffic tracks")
 
     a = cmd(
         "recon",
@@ -515,6 +517,12 @@ def build_parser() -> argparse.ArgumentParser:
     a = cmd("bundle", "save a standalone folder containing the local viewer, clips and telemetry")
     a.add_argument("name", help="reconstructed run")
     a.add_argument("--out", type=Path, required=True, help="new directory outside the source tree")
+
+    a = cmd("compare", "pair a chase export with the corresponding front camera frames", data=True)
+    a.add_argument("name", help="synchronized run")
+    a.add_argument("--video", type=Path, required=True, help="chase MP4 at source frame rate")
+    a.add_argument("--start", type=float, default=0, help="same start as the chase render, in seconds")
+    a.add_argument("--out", type=Path, required=True, help="new MP4")
 
     a = cmd(
         "render",
@@ -942,6 +950,8 @@ def dispatch(args) -> None:
     elif c == "calibrate":
         work = need_prep(args.name)
         cmd = [sys.executable, "-m", "tsplat.rig", str(work), str(args.threads)]
+        if args.fixed_rig:
+            cmd.extend(["--fixed-rig", str(args.fixed_rig)])
         if args.reuse_matches:
             cmd.append("--reuse-matches")
         if args.sparse_only:
@@ -956,7 +966,14 @@ def dispatch(args) -> None:
         need_files = ["viewer/path.json", "calibration.json", "instances/front/detections.json"]
         if not all((work / f).is_file() for f in need_files):
             raise SystemExit("segment and calibrate the run first")
-        boxtruck.build(work, args.truck)
+        if args.truck_only and not args.truck:
+            raise SystemExit("--truck-only requires --truck")
+        if args.truck:
+            boxtruck.build(work, args.truck)
+        if not args.truck_only:
+            from . import actors
+
+            actors.fit(work, keep_truck=bool(args.truck))
         install_viewer(work / "viewer")
     elif c == "surface":
         from . import road
@@ -997,6 +1014,11 @@ def dispatch(args) -> None:
             metres=args.metres,
             source=args.source,
         )
+    elif c == "compare":
+        from . import compare
+
+        work = need_recon(args.name, "hw4-clock.json")
+        compare.compare(work, Path(args.data).expanduser(), args.video, args.start, args.out)
     elif c == "bundle":
         from . import bundle
 

@@ -531,7 +531,7 @@ if (!look) {
 look.adoptCar(carApi.group); // the built-in car, or the user's model if it already finished loading
 window.otrvLook = look; // test hook: quality level, targets
 const replay = (FEATURES?.road || FEATURES?.traffic)
-  ? await import("./replay.js").then(m => m.makeReplay(THREE, FEATURES, scene, look, M, UP))
+  ? await import("./replay.js").then(m => m.makeReplay(THREE, FEATURES, scene, look, M, UP, camera))
   : null;
 
 // ---- recorded path: Catmull-Rom positions and (smoothed) headings ----
@@ -2010,10 +2010,10 @@ function loop(now) {
   readInput(rdt); // gamepad buttons (Start / Y / Back) and the horn also work during replay
   const ps = poseAt(clock);
   placeCar(ps, clock);
-  replay?.update(clock, ready, false);
   updateRibbon(clock);
   if (ready && carSettled) look.refreshEnv(car.position, { hide: [ribbon] });
   updateCamera(ps, dt, rdt);
+  replay?.update(clock, ready, false);
   car.visible = ready && carSettled && carVisibleFrom(camera);
   ribbon.visible = ready;
   updateKeyLight();
