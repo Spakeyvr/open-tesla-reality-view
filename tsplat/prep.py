@@ -596,6 +596,8 @@ STALE_DIRS = (
     "masks",
     "sky",
     "viewer/cams",
+    "viewer/road",
+    "viewer/traffic",
     "sparse",
     "dense",
     "dense_base",
@@ -609,6 +611,13 @@ STALE_DIRS = (
 )
 STALE_FILES = (
     "colmap.db",
+    "colmap.db-shm",
+    "colmap.db-wal",
+    "colmap.db-journal",
+    "matched.json",
+    "eval.json",
+    "viewer/road.json",
+    "viewer/georef.json",
     hw4.CLOCK,
     "exposures.csv",
     "calibration.json",

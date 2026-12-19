@@ -395,7 +395,8 @@ renderer.toneMapping = THREE.AgXToneMapping;
 renderer.toneMappingExposure = 1.05;
 stage.prepend(renderer.domElement);
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0b0d10);
+scene.background = path.sky?.horizon
+  ? new THREE.Color(...path.sky.horizon).convertSRGBToLinear() : new THREE.Color(0x0b0d10);
 const camera = new THREE.PerspectiveCamera(45, 1, 0.05 * M, 2000 * M);
 camera.up.copy(UP);
 const spark = new SparkRenderer({ renderer });
@@ -444,7 +445,7 @@ scene.add(egoHole);
 // model (models/car.json + .glb/.gltf, see loadUserCar below) can replace its body at runtime; both
 // expose the same small API, so lamps, steering and wheel spin keep working.
 const CAR = { camZ: 0.8, wheelZ: DIMS.wheelbase / 2, wheelR: DIMS.wheelR };
-let carApi = buildCar(THREE);
+let carApi = buildCar(THREE, path.rig ? { paint: "#abb9c5", detailed: true } : {});
 const car = new THREE.Group();
 let carBody = carApi.body;
 car.add(carApi.group);
@@ -531,7 +532,7 @@ look.adoptCar(carApi.group); // the built-in car, or the user's model if it alre
 window.otrvLook = look; // test hook: quality level, targets
 
 // ---- recorded path: Catmull-Rom positions and (smoothed) headings ----
-const CAM_HEIGHT = 1.4; // front camera height above road (m)
+const CAM_HEIGHT = path.camHeight ?? 1.4; // front camera height above road (m)
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const easeInOut = (u) => (u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2);
 const _m4 = new THREE.Matrix4(), _v = new THREE.Vector3(), _v2 = new THREE.Vector3();
@@ -650,7 +651,9 @@ function updateRibbon(t) {
 // framing doesn't depend on speed). Follow modes accept a user orbit/zoom offset (drag / wheel /
 // pinch) that springs back behind the car after ~2 s idle; free mode uses OrbitControls on a proxy
 // camera whose target is dragged along with the car.
-const CHASE = { back: 7.2, up: 2.7, ahead: 4.5, aim: 0.6, fov: 45, halfLife: 0.35 };
+const CHASE = path.rig
+  ? { back: 8.25, up: 3.85, ahead: 6.4, aim: 0.42, fov: 49, halfLife: 0.24 }
+  : { back: 7.2, up: 2.7, ahead: 4.5, aim: 0.6, fov: 45, halfLife: 0.35 };
 const DRIVER = { fov: 60 };
 // Drone: Tesla "Reality View"-style high rear view, 11 m back, 8 m up, aiming 2.5 m ahead at 0.8 m
 const DRONE = { back: 11, up: 8, ahead: 2.5, aim: 0.8, fov: 48 };
@@ -709,6 +712,17 @@ const RIG = {
 };
 let rigCam = "front";
 function rigPose(out, ps) {
+  const c = path.rig?.[rigCam];
+  if (c) {
+    // COLMAP coordinates are right, down, forward. The vehicle uses left, up, forward.
+    const [x, y, z] = c.centre_relative_to_front_m;
+    const eye = new THREE.Vector3(-x, -y, z).applyQuaternion(ps.q).multiplyScalar(M).add(ps.p);
+    const a = c.camera_to_front;
+    const dir = new THREE.Vector3(-a[0][2], -a[1][2], a[2][2]).applyQuaternion(ps.q).applyAxisAngle(UP, view.yaw);
+    const target = eye.clone().addScaledVector(dir, 10 * M).addScaledVector(UP, 10 * Math.tan(view.pitch * 0.6) * M);
+    const vfov = THREE.MathUtils.radToDeg(c.size[1] / c.params[0]);
+    return lookPose(out, eye, target, clamp(vfov / view.zoom, 22, 109));
+  }
   const r = RIG[rigCam] ?? RIG.front;
   if (!r.pos) return driverPose(out, ps);
   const eye = new THREE.Vector3(...r.pos).applyQuaternion(ps.q).multiplyScalar(M).add(ps.carPos);
@@ -1017,6 +1031,7 @@ const clipStart = (() => {
 })();
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 function fmtDate(t) {
+  if (path.rig && tel[0]?.seq != null) return "HW4  ·  " + fmt(t);
   if (!clipStart) return path.clip ?? "";
   const d = new Date(clipStart.getTime() + t * 1000);
   return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()} · ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -1089,7 +1104,8 @@ function placeCar(ps, t) {
   car.position.copy(ps.carPos);
   egoHole.position.copy(car.position); egoHole.quaternion.copy(car.quaternion);
   const s = telAt(t);
-  setCarSignals({ brake: !!s?.brake, blinkL: !!s?.blinkL, blinkR: !!s?.blinkR, steer: s?.steer != null ? THREE.MathUtils.degToRad(s.steer * steerSign) / 15 : 0, t });
+  setCarSignals({ brake: !!s?.brake, blinkL: !!s?.blinkL, blinkR: !!s?.blinkR,
+    spin: arcAt(t) / CAR.wheelR, steer: s?.steer != null ? THREE.MathUtils.degToRad(s.steer * steerSign) / 15 : 0, t });
 }
 // hide the car while the camera is inside it (driver view, start of the intro, blends)
 function carVisibleFrom(cam) {

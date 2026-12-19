@@ -202,6 +202,38 @@ def fake_brush(tmp_path, monkeypatch):
     return work
 
 
+def test_short_checkpoints_and_validation(fake_brush):
+    with pytest.raises(SystemExit, match="interval"):
+        recon.train(fake_brush, fake_brush / "dense", 400, False, checkpoint_steps=300)
+    assert (fake_brush / "splat" / "splat_99999.ply").exists()
+    recon.train(fake_brush, fake_brush / "dense", 400, False, checkpoint_steps=100)
+    assert len(list((fake_brush / "splat").glob("splat_*.ply"))) == 4
+
+
+def test_interrupt_stops_brush(monkeypatch):
+    class Process:
+        stopped = False
+
+        @property
+        def stderr(self):
+            raise KeyboardInterrupt
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.stopped = True
+
+        def wait(self, timeout):
+            assert timeout > 0
+
+    p = Process()
+    monkeypatch.setattr(recon.subprocess, "Popen", lambda *a, **k: p)
+    with pytest.raises(KeyboardInterrupt):
+        recon.run_brush(["fake", "dataset"])
+    assert p.stopped
+
+
 def test_train_fresh_splat_dir_and_final_export(fake_brush):
     work = fake_brush
     dest = recon.train(work, work / "dense", 8000, viewer=False, eval_every=8)

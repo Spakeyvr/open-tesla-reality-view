@@ -6,6 +6,12 @@ target/
 *.MP4
 *.ply
 *.pt
+TeslaCam*.zip
+sync.csv
+exposures.csv
+hw4-clock.json
+RecentClips/
+TeslaCam/
 !docs/media/**
 
 # python / tooling

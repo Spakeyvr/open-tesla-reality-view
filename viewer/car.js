@@ -47,7 +47,7 @@ const SEG_PER_STATION = 16, N_LOW = 40, N_UP = 76;
 const ARCH_R = 0.405, ARCH_IN = 0.70;  // wheel-well radius and inner wall (half-width)
 const COLORS = { trim: "#141619", glass: "#0a0c10" };
 
-export function buildCar(THREE, { paint = "#f2f3f5" } = {}) {
+export function buildCar(THREE, { paint = "#f2f3f5", detailed = false } = {}) {
   const lerp = (a, b, t) => a + (b - a) * t;
   const clamp01 = (x) => Math.max(0, Math.min(1, x));
   const ss = (d, w) => { const t = clamp01((d + w) / (2 * w)); return t * t * (3 - 2 * t); }; // soft "d > 0"
@@ -200,6 +200,31 @@ export function buildCar(THREE, { paint = "#f2f3f5" } = {}) {
   const bodyGroup = new THREE.Group();
   group.add(bodyGroup);
   bodyGroup.add(new THREE.Mesh(body, mats.body));
+  if (detailed) {
+    // Smoked lamp housing, rear valance and a neutral replay plate. No vehicle identifiers.
+    const trim = (test, material, offset = 0.002) =>
+      bodyGroup.add(new THREE.Mesh(overlay((q) => rearFace(q) && test(q), offset), material));
+    trim((q) => Math.abs(q.y - 1.028) < (ax(q) < 0.55 ? 0.032 : 0.094), mats.lens);
+    trim((q) => q.y < 0.454 + ax(q) * 0.065, mats.trim);
+    trim((q) => ax(q) > 0.58 && ax(q) < 0.79 && Math.abs(q.y - 0.536) < 0.014, mats.tail, 0.005);
+    trim((q) => q.z < -2.175 && Math.abs(q.y - 1.141) < 0.009, mats.lens);
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.47, 0.174, 0.048), mats.trim);
+    frame.position.set(0, 0.747, -2.381);
+    bodyGroup.add(frame);
+    const plate = document.createElement("canvas");
+    plate.width = 512; plate.height = 160;
+    const ctx = plate.getContext("2d");
+    ctx.fillStyle = "#d9deda"; ctx.fillRect(0, 0, 512, 160);
+    ctx.fillStyle = "#233241"; ctx.font = "bold 101px sans-serif";
+    ctx.textAlign = "center"; ctx.fillText("HW4", 256, 116);
+    const map = new THREE.CanvasTexture(plate);
+    map.colorSpace = THREE.SRGBColorSpace;
+    const ID = new THREE.Mesh(new THREE.PlaneGeometry(0.416, 0.131),
+      new THREE.MeshBasicMaterial({ map, toneMapped: false }));
+    ID.position.set(0, 0.747, -2.406);
+    ID.rotation.y = Math.PI;
+    bodyGroup.add(ID);
+  }
   bodyGroup.add(new THREE.Mesh(overlay(head, 0.004), mats.lens));
   bodyGroup.add(new THREE.Mesh(overlay((q) => drl(q) && !amberF(q), 0.007), mats.drl));
   bodyGroup.add(new THREE.Mesh(overlay((q) => (bar(q) || cLamp(q)) && !amberR(q), 0.005), mats.tail));

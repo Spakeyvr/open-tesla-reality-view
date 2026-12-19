@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import platform
 import re
+import shutil
 import subprocess
 import time
 import warnings
@@ -88,6 +89,17 @@ def _sfm_model(work: Path) -> Path:
 
 
 def reprojection(model: Path) -> dict:
+    if not shutil.which("colmap"):
+        try:
+            import pycolmap as pc
+        except ImportError as e:
+            raise FileNotFoundError("install COLMAP or the rig extra to score the sparse model") from e
+        scene = pc.Reconstruction(model)
+        return {
+            "reproj_px": scene.compute_mean_reprojection_error(),
+            "points": scene.num_points3D(),
+            "obs_per_image": scene.compute_mean_observations_per_reg_image(),
+        }
     r = subprocess.run(["colmap", "model_analyzer", "--path", str(model)], capture_output=True, text=True)
     text = r.stdout + r.stderr
 
@@ -338,11 +350,19 @@ def environment() -> dict:
     from . import brush
 
     git = _version(["git", "rev-parse", "--short", "HEAD"])
+    colmap = _version(["colmap", "-h"])
+    if colmap == "?":
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            colmap = f"pycolmap {version('pycolmap')}"
+        except PackageNotFoundError:
+            pass
     return {
         "chip": chip,
         "ram_gb": ram,
         "os": platform.platform(),
-        "colmap": _version(["colmap", "-h"]),
+        "colmap": colmap,
         "brush": _version([brush.path(), "--version"]),
         "git": git,
     }

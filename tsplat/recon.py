@@ -43,10 +43,23 @@ def run_brush(args: list[str], attempts: int = BRUSH_LOAD_ATTEMPTS) -> None:
         print("$", " ".join(args[:2]), "...", flush=True)
         p = subprocess.Popen(args, stderr=subprocess.PIPE, text=True, errors="replace")
         tail: deque[str] = deque(maxlen=50)
-        for line in p.stderr:
-            sys.stderr.write(line)
-            tail.append(line)
-        if p.wait() == 0:
+        try:
+            for line in p.stderr:
+                sys.stderr.write(line)
+                tail.append(line)
+            code = p.wait()
+        except KeyboardInterrupt:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            raise
+        if code == -2:
+            raise KeyboardInterrupt
+        if code == 0:
             return
         if attempt < attempts and BRUSH_LOAD_ERROR in "".join(tail):
             print(f"Brush failed to load the dataset (an intermittent Brush error); retry {attempt}/{attempts - 1}")
@@ -346,11 +359,14 @@ def train(
     eval_every: int = 0,
     extra: list[str] | tuple = (),
     rules=None,
+    checkpoint_steps: int | None = None,
 ) -> Path:
     """Train the splat. eval_every=N holds out every Nth view and saves its renders for `otrv bench`;
     `extra` is passed through to Brush (e.g. --seed); `rules` (clean.Rules) prunes and dehazes the
     result on its way to viewer/scene.ply. splat/ is emptied first so a failed run can't leave an
     older run's splat or eval renders behind."""
+    if steps < 1 or (checkpoint_steps is not None and (checkpoint_steps < 1 or steps % checkpoint_steps)):
+        raise SystemExit("use positive steps and a checkpoint interval that evenly divides the total")
     out = work / "splat"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
@@ -362,7 +378,7 @@ def train(
         "--export-path",
         str(out.resolve()),  # absolute: Brush 1.x resolves a relative one against the dataset's parent
         "--export-every",
-        str(export_every(steps)),
+        str(checkpoint_steps or export_every(steps)),
         "--export-name",
         "splat_{iter}.ply",
         *extra,
@@ -469,6 +485,7 @@ def export_path(work: Path, dense: Path) -> Path:
     lines = _image_lines(dense)
     centres: dict[int, list] = {}
     ups: dict[int, list] = {}
+    axes: dict[int, np.ndarray] = {}
     # Follow the front camera (rig reference, CAM_HEIGHT above the road) when it is registered.
     # Averaging all cameras pulls the point down/back (the back camera is ~3 m behind and lower) and
     # tilts "up" (the back camera is pitched down), which sank the car into the road.
@@ -482,6 +499,8 @@ def export_path(work: Path, dense: Path) -> Path:
         idx = int(Path(p[9]).stem.split("_")[-1])
         centres.setdefault(idx, []).append(-R.T @ t)
         ups.setdefault(idx, []).append(R.T @ np.array([0, -1.0, 0]))
+        if ref:
+            axes[idx] = R[2]
     if len(centres) < 3:
         raise SystemExit("too few registered frames to build a camera path")
     idxs = sorted(centres)
@@ -506,6 +525,11 @@ def export_path(work: Path, dense: Path) -> Path:
     if not np.isfinite(up_length) or up_length <= 1e-9:
         raise SystemExit("camera path has no consistent up direction")
     up /= up_length
+    # During a turn the roof camera moves sideways relative to the rear axle.
+    # A calibrated front camera measures the body heading even when nearly stopped.
+    calibrated = bool(axes) and (work / "calibration.json").is_file()
+    if calibrated:
+        F = np.array([axes[i] for i in idxs])
     F -= np.outer(F @ up, up)
     lengths = np.linalg.norm(F, axis=1, keepdims=True)
     if not np.isfinite(F).all() or (lengths <= 1e-9).any():
@@ -537,6 +561,9 @@ def export_path(work: Path, dense: Path) -> Path:
         "timestamp": meta.get("timestamp"),
     }
     sky_json = work / "sky.json"
+    if calibrated:
+        doc["headingSource"] = "rig"
+        doc["rig"] = json.loads((work / "calibration.json").read_text())["cameras"]
     colours = json.loads(sky_json.read_text()).get("colours") if sky_json.exists() else None
     if colours:  # mean real sky colour, sRGB 0-1: the viewer's background gradient
         doc["sky"] = {"top": colours["top"], "horizon": colours["horizon"]}

@@ -362,6 +362,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=15000,
         help="Brush training steps; time is ~linear in steps (30000 steps on 240 images: 73 min on an M4 16 GB)",
     )
+    a.add_argument(
+        "--checkpoint-steps",
+        type=int,
+        help="save a viewable PLY every N steps. N must divide --steps. These are exports, not optimizer state.",
+    )
     a.add_argument("--global-mapper", action="store_true", help="use COLMAP's global mapper instead of incremental")
     a.add_argument(
         "--camera-model",
@@ -630,6 +635,9 @@ def cmd_suggest(args) -> None:
 
 
 def cmd_recon(args) -> None:
+    checkpoint = getattr(args, "checkpoint_steps", None)
+    if checkpoint is not None and (checkpoint < 1 or args.steps % checkpoint):
+        raise SystemExit("--checkpoint-steps must be positive and divide --steps")
     work = need_prep(args.name)
     if args.backend == "visloc":
         doctor.preflight("recon", skip=("colmap", "brush"))
@@ -733,7 +741,8 @@ def cmd_recon(args) -> None:
     rules = clean_rules(args, args.sky)
     if args.eval:
         holdout.apply(work, dense, split)
-    recon.train(work, dense, args.steps, args.live, holdout.BRUSH_SPLIT if args.eval else 0, brush_args, rules)
+    opts = {"checkpoint_steps": checkpoint} if checkpoint else {}
+    recon.train(work, dense, args.steps, args.live, holdout.BRUSH_SPLIT if args.eval else 0, brush_args, rules, **opts)
     timings["train"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     collision.run(work)
@@ -759,6 +768,7 @@ def cmd_recon(args) -> None:
                 "sky": args.sky,
                 "sky_counts": sky_counts,
                 "dense_init": args.dense_init,
+                "checkpoint_steps": checkpoint or recon.export_every(args.steps),
                 "color_norm": args.color_norm,
                 "clean": dataclasses.asdict(rules),
             }
