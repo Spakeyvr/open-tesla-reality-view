@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -241,6 +242,34 @@ def _finished(directory, shapes, rate, count):
         return False
 
 
+def _render(span, render, first, write, progress):
+    """Keep Playwright on its calling thread. Only one writer owns both encoders."""
+    if not hasattr(render, "batch"):
+        for i in span:
+            write(i, render(i - first))
+            if i % 10 == 0 or i + 1 == span.stop:
+                progress(i + 1)
+        return
+
+    def encode(start, frames):
+        for i, frame in enumerate(frames, start=start):
+            write(i, frame)
+        return start + len(frames)
+
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        pending = None
+        for start in range(span.start, span.stop, render.limit):
+            count = min(render.limit, span.stop - start)
+            frames = render.batch(start - first, count)
+            if len(frames) != count:
+                raise ValueError("incomplete render batch")
+            if pending is not None:
+                progress(pending.result())
+            pending = writer.submit(encode, start, frames)
+        if pending is not None:
+            progress(pending.result())
+
+
 def write_part(root, shapes, rec, span, render, first, source, comparison, progress):
     root.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -249,14 +278,14 @@ def write_part(root, shapes, rec, span, render, first, source, comparison, progr
             outputs = {
                 name: stack.enter_context(encoder(stage / name, shape, rec.fps)) for name, shape in shapes.items()
             }
-            for i in span:
-                bgr = render(i - first)
+
+            def write(i, bgr):
                 outputs["view.mp4"](bgr)
                 if comparison:
                     real = source.frame(*rec.locate(i, "front"))
                     outputs["pair.mp4"](comparison.draw(real, bgr, i / float(rec.fps)))
-                if i % 10 == 0 or i + 1 == span.stop:
-                    progress(i + 1)
+
+            _render(span, render, first, write, progress)
         listing = {}
         for name, shape in shapes.items():
             probe_movie(stage / name, len(span), shape, rec.fps)

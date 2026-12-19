@@ -100,7 +100,7 @@ def test_build_keeps_observed_markings_and_alpha(tmp_path, monkeypatch):
     cv2 = pytest.importorskip("cv2")
     rec, motion, _, size, expected, rows = scene()
 
-    def exposures(front, requests, offset):
+    def exposures(front, requests, offset, cancel=None):
         for i in sorted(requests):
             image = np.full((*size[::-1], 3), 70, np.uint8)
             q = rows[i, 3:].reshape(-1, 2).round().astype(np.int32)
@@ -283,3 +283,84 @@ def test_adjacent_panels_need_matching_print_and_geometry(monkeypatch):
     assert len(list(signs._complete_faces(panels, rec, motion, cam))) == 2
     rec.locate = lambda frame, camera: (None, -1)
     assert len(list(signs._complete_faces(panels, rec, motion, cam))) == 2
+
+
+def test_integral_correlation_matches_all_diamond_templates():
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(42)
+    radii = (5, 7, 10, 14, 20, 28, 40)
+    for small in (rng.integers(0, 256, (107, 167), dtype=np.uint8), np.full((107, 167), 255, np.uint8)):
+        for radius, response in signs._correlation(small, radii):
+            pad = radius + 2
+            y, x = np.mgrid[-pad : pad + 1, -pad : pad + 1]
+            template = ((abs(x) + abs(y)) <= radius).astype(np.uint8) * 255
+            expected = cv2.matchTemplate(small, template, cv2.TM_CCOEFF_NORMED)
+            np.testing.assert_allclose(response, expected, atol=5e-6)
+
+
+def test_parallel_cancel_joins_active_decoders(tmp_path, monkeypatch):
+    from concurrent.futures import CancelledError
+    from threading import Barrier, Event
+
+    rec, motion, *_ = scene()
+    rec.clips *= 3
+    cancel = Event()
+    enter = Barrier(2, timeout=4)
+    left = []
+
+    def measure(clip, motion, cam, cache, boxes, cuts, stopped):
+        try:
+            enter.wait()
+            cancel.set()
+            signs._checkpoint(stopped)
+        finally:
+            left.append(clip)
+
+    monkeypatch.setattr(signs, "_cached", measure)
+    with pytest.raises(CancelledError):
+        signs.build(tmp_path / "out", rec, motion, [], range(20), tmp_path, workers=2, cancel=cancel)
+    assert len(left) == 2
+    assert not list((tmp_path / "out").iterdir())
+    with pytest.raises(CancelledError):
+        signs.build(tmp_path / "unused", rec, motion, [], range(20), tmp_path, cancel=cancel)
+    assert not (tmp_path / "unused").exists()
+
+
+def test_tied_diamonds_keep_reference_order(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    y, x = np.mgrid[:170, :600]
+    mask = (((abs(x - 130) + abs(y - 85)) <= 14) | ((abs(x - 410) + abs(y - 85)) <= 14)).astype(np.uint8) * 255
+    found = list(signs._diamonds(mask))
+
+    def reference(small, radii):
+        for r in radii:
+            pad = r + 2
+            y, x = np.mgrid[-pad : pad + 1, -pad : pad + 1]
+            template = ((abs(x) + abs(y)) <= r).astype(np.uint8) * 255
+            yield r, cv2.matchTemplate(small, template, cv2.TM_CCOEFF_NORMED)
+
+    monkeypatch.setattr(signs, "_correlation", reference)
+    assert len(found) == 2
+    np.testing.assert_array_equal(found, list(signs._diamonds(mask)))
+
+
+def test_sequential_clip_cancel_during_long_gap(monkeypatch):
+    pytest.importorskip("cv2")
+    from concurrent.futures import CancelledError
+    from threading import Event
+
+    from tsplat.reality.recording import Reader
+
+    cancel = Event()
+    pts = np.arange(1000) / 36
+    pts[500:] += 0.2
+    front = SimpleNamespace(fps=36, pts=pts)
+
+    def frame(self, stream, index):
+        assert stream is front and index < 100
+        self.i = index
+        cancel.set()
+
+    monkeypatch.setattr(Reader, "frame", frame)
+    with pytest.raises(CancelledError):
+        list(signs._exposures(front, [900], 0, cancel.is_set))

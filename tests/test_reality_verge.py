@@ -100,7 +100,7 @@ def test_absent_feeds_and_weak_parallax_leave_tiles_untouched(tmp_path, monkeypa
     relief = verge.Relief()
     assert verge.enhance(tmp_path, rec, motion, [], span, iter(rows), None, relief=relief) == rows
     rec.locate = lambda i, _: (SimpleNamespace(size=(64, 48)), i)
-    monkeypatch.setattr(verge, "_sweep", lambda *a: np.zeros((len(verge._HEIGHTS), len(a[-1][::2]), 41), "f"))
+    monkeypatch.setattr(verge, "_sweep", lambda *a, **_: np.zeros((len(verge._HEIGHTS), len(a[-1][::2]), 41), "f"))
     assert verge.enhance(tmp_path, rec, motion, [], span, rows, None, relief=relief) == rows
     for name in rows[0].values():
         assert (tmp_path / name).read_bytes() == b"untouched"
@@ -233,3 +233,73 @@ def test_weak_pavement_does_not_follow_disconnected_upper_features():
     edge = np.array([50.0])
     dx = np.arange(25)
     np.testing.assert_array_equal(verge._join(left, edge, dx), verge._join(right, edge, dx))
+
+
+def test_two_worker_cancellation_does_not_publish_partial_results(tmp_path, monkeypatch):
+    from threading import Event
+
+    cancel = Event()
+    rec, motion = _drive()
+    rec.locate = lambda i, _: (SimpleNamespace(size=(160, 96)), i)
+    closed = []
+
+    class Reader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            closed.append(True)
+
+        def frame(self, *_):
+            cancel.set()
+            return np.zeros((96, 160, 3), "uint8")
+
+    monkeypatch.setattr(verge, "Reader", Reader)
+    with pytest.raises(KeyboardInterrupt):
+        verge.enhance(
+            tmp_path,
+            rec,
+            motion,
+            [],
+            range(17, 26),
+            [dict(mesh="a.mesh", texture="a.jpg")],
+            None,
+            workers=2,
+            cancel=cancel,
+        )
+    assert closed
+    assert not list(tmp_path.iterdir())
+
+
+def test_height_and_colour_match_portable_path(monkeypatch):
+    rec, motion = _drive(35)
+    stream = SimpleNamespace(size=(320, 204))
+    rec.locate = lambda i, _: (stream, i)
+    road = terrain._Road(motion, 0, len(rec.time), 36)
+    masks = terrain._Masks(rec, [], 0, len(rec.time))
+    name = "right_pillar"
+    lens = lenses(motion.align)[name]
+    s = np.arange(3, 32, 0.25)
+    x = np.arange(4, 24.01, 0.25)
+    views = verge._views(rec, road, name, s)
+    grid = road.points(s, x)
+
+    class Reader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def frame(self, stream, i):
+            return np.random.default_rng(i).integers(0, 256, (204, 320, 3), dtype="uint8")
+
+    monkeypatch.setattr(verge, "Reader", Reader)
+    scored = verge._sweep(road, masks, name, lens, views, grid, s)
+    surface = verge._solve(scored, s[::2], x[::2])
+    fast = verge._texture(road, masks, name, lens, views, 1, surface, 15, 20)[2]
+    monkeypatch.setattr(terrain, "_native", lambda: None)
+    reference = verge._sweep(road, masks, name, lens, views, grid, s)
+    slow = verge._texture(road, masks, name, lens, views, 1, surface, 15, 20)[2]
+    np.testing.assert_allclose(scored, reference, atol=1e-5)
+    np.testing.assert_array_equal(fast, slow)

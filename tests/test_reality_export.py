@@ -21,7 +21,14 @@ def settings(*flags):
 def test_defaults_and_window():
     args = settings()
     assert cli.validate(args) == Chase(1920, 1080)
-    assert args.quality == "detail" and args.steps == 15400
+    assert args.quality == "auto" and args.steps == 2380
+    for mode, budget in (("fast", 2380), ("detail", 15400)):
+        explicit = settings("--quality", mode)
+        cli.validate(explicit)
+        assert explicit.steps == budget
+    limited = settings("--steps", "300")
+    cli.validate(limited)
+    assert limited.quality == "fast" and limited.steps == 300
     args = settings("--quality", "standard", "--start", "0.5", "--duration", "1.25", "--size", "1280x720")
     assert cli.validate(args) == Chase(1280, 720)
     assert args.steps == 8800

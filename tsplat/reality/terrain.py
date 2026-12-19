@@ -7,7 +7,11 @@ anchored to the continuous recording, not to the start of an exported tile.
 
 from __future__ import annotations
 
+import ctypes as ct
+import functools
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
 
@@ -27,6 +31,57 @@ _MARGIN = 16
 _WIDTH = int(_U[-1]) + 2 * _MARGIN
 _MAX_LENGTH = 54.0
 _BEFORE, _AFTER = 32.0, 64.0
+
+
+@functools.cache
+def _native():
+    """Optional CPU helpers with checked layouts and a NumPy fallback."""
+    import os
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    source = Path(__file__).with_name("road_kernels.cpp")
+    if os.name == "nt" or not source.is_file():
+        return None
+    with tempfile.TemporaryDirectory(prefix="otrv-road-") as directory:
+        path = Path(directory) / "road.so"
+        try:
+            subprocess.run(
+                [
+                    os.environ.get("CXX", "c++"),
+                    "-std=c++17",
+                    "-shared",
+                    "-O3",
+                    "-fPIC",
+                    "-ffp-contract=off",
+                    str(source),
+                    "-o",
+                    str(path),
+                ],
+                check=True,
+                stderr=subprocess.DEVNULL,
+            )
+            lib = ct.CDLL(str(path))
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    ptr, num = ct.c_void_p, ct.c_int
+    for func, args in (
+        (lib.project, [ptr] * 5 + [num, num]),
+        (lib.vote, [ptr] * 2 + [num] * 4 + [ptr] * 3),
+        (lib.overlay, [ptr] * 3 + [num] * 3),
+        (lib.choose, [ptr] * 4 + [num] * 3),
+        (lib.median, [ptr] * 2 + [num] * 2 + [ptr] * 2),
+    ):
+        func.argtypes = args
+        func.restype = None
+    return lib
+
+
+def _ptr(array, dtype, shape, *, rows=False):
+    if array.dtype != dtype or array.shape != shape or not (array[0] if rows else array).flags.c_contiguous:
+        raise ValueError(f"expected a contiguous {dtype} array of shape {shape}")
+    return array.ctypes.data
 
 
 def _smooth(x):
@@ -53,7 +108,11 @@ class _Road:
         if len(self.ids) > 1:
             for k, j in enumerate((0, -1)):
                 d = self.distance[j]
-                q = np.interp(d + (1.0 if k == 0 else -1.0), self.distance, np.arange(len(self.ids)))
+                q = np.interp(
+                    d + (1.0 if k == 0 else -1.0),
+                    self.distance,
+                    np.arange(len(self.ids)),
+                )
                 # Use motion along the body axis, including backing up.
                 step = self.pos[int(np.ceil(q) if k == 0 else np.floor(q))] - self.pos[j]
                 direction = yaw(step, -self.angle[j])[2] * (1.0 if k == 0 else -1.0)
@@ -99,11 +158,18 @@ class _Tile:
 
     def mesh(self):
         # Shared boundary vertices are computed at the exact requested distance.
-        s = np.r_[self.a, np.arange(np.floor(self.a * 2.0) + 1.0, np.ceil(self.b * 2.0)) / 2.0, self.b]
+        s = np.r_[
+            self.a,
+            np.arange(np.floor(self.a * 2.0) + 1.0, np.ceil(self.b * 2.0)) / 2.0,
+            self.b,
+        ]
         x = np.arange(-24.0, 25.0)
         w, h = self.size
         xyz = self.road.points(s, x).reshape(-1, 3)
-        uv = np.stack(np.meshgrid((_MARGIN + np.interp(x, _X, _U)) / w, (s - self.base) * _PPM / h), axis=-1)
+        uv = np.stack(
+            np.meshgrid((_MARGIN + np.interp(x, _X, _U)) / w, (s - self.base) * _PPM / h),
+            axis=-1,
+        )
         n = len(x)
         top = np.arange(len(s) * n, dtype=np.int32).reshape(-1, n)[:-1, :-1].ravel()
         triangles = np.stack((top, top + n, top + 1, top + 1, top + n, top + n + 1), axis=1).reshape(-1, 3)
@@ -111,7 +177,11 @@ class _Tile:
         area = (q[:, 2] - p[:, 2]) * (r[:, 0] - p[:, 0]) - (q[:, 0] - p[:, 0]) * (r[:, 2] - p[:, 2])
         flip = area < 0
         triangles[flip] = triangles[flip, ::-1]
-        return xyz.astype("f"), triangles[abs(area) > 1.0e-9], uv.reshape(-1, 2).astype("f")
+        return (
+            xyz.astype("f"),
+            triangles[abs(area) > 1.0e-9],
+            uv.reshape(-1, 2).astype("f"),
+        )
 
 
 class _Masks:
@@ -146,7 +216,10 @@ class _Masks:
                     max(0.007 * w, (0.13 if camera == "front" else 0.08) * size) + abs(offset) * (0.04 * size + 2)
                 )
                 foot = int((b - y) * (0.59 if camera == "front" else 0.26))
-                mask[max(0, y - margin) : min(h, b + margin + foot), max(0, x - margin) : min(w, r + margin)] = 255
+                mask[
+                    max(0, y - margin) : min(h, b + margin + foot),
+                    max(0, x - margin) : min(w, r + margin),
+                ] = 255
             reject = cv2.remap(mask, uv * np.array([w, h], "f"), None, cv2.INTER_LINEAR)
             distance = cv2.distanceTransform((reject == 0).astype("uint8"), cv2.DIST_L2, 3)
             weight *= _smooth((distance - 1.0) / 5.0)
@@ -165,29 +238,42 @@ class _Patch:
     name: str
 
 
-def _projection(xyz, motion, j, name, lens, size):
-    """Project world samples and estimate reliability from the incidence angle."""
+def _local(xyz, motion, j):
     delta = xyz - motion.pos[j]
     basis = getattr(motion, "basis", None)
-    local = delta @ basis[j] if basis is not None else yaw(delta, -motion.angle[j])
-    p = (local - lens.centre) @ lens.axes
+    return delta @ basis[j] if basis is not None else yaw(delta, -motion.angle[j])
+
+
+def _projection(xyz, motion, j, name, lens, size):
+    """Project world samples and estimate reliability from the incidence angle."""
+    return _project(_local(xyz, motion, j), name, lens, size)
+
+
+def _fourth(value):
+    value *= value
+    value *= value
+    return value
+
+
+def _project(local, name, lens, size):
+    p = (local - lens.centre) @ lens.axes[:, 2]
     uv = (lens.project(local, size, extend=True) / size).astype("f")
     u, v = uv[..., 0], uv[..., 1]
     x, z = abs(local[..., 0]), local[..., 2]
     # Sensor borders, hood, bumper, roof and anything behind the sensor.
-    weight = _smooth((np.minimum(u, 1.0 - u) - 0.016) / 0.045) * _smooth((v - 0.14) / 0.07) * (p[..., 2] > 0.25)
+    weight = _smooth((np.minimum(u, 1.0 - u) - 0.016) / 0.045) * _smooth((v - 0.14) / 0.07) * (p > 0.25)
     if name == "front":
         aim = np.maximum(9.8, x * 2.72 + 1.55)
         weight *= _smooth((0.872 - v) / 0.045) * _smooth((z - 6.0) / 2.0) * _smooth((29.0 - z) / 5.0)
-        weight *= 5.0 * _smooth((8.5 - x) / 3.0) / (1.0 + ((z - aim) / 1.9) ** 4)
+        weight *= 5.0 * _smooth((8.5 - x) / 3.0) / (1.0 + _fourth((z - aim) / 1.9))
     elif name == "back":
         aim = np.maximum(6.6, x * 0.55 + 4.5)
         weight *= _smooth((0.68 - v) / 0.09) * _smooth((-z - 4.0) / 2.0) * _smooth((16.0 + z) / 4.0)
-        weight *= 0.45 * _smooth((7.0 - x) / 3.0) / (1.0 + ((z + aim) / 3.1) ** 4)
+        weight *= 0.45 * _smooth((7.0 - x) / 3.0) / (1.0 + _fourth((z + aim) / 3.1))
     else:
         weight *= _smooth((0.959 - v) / 0.049) * _smooth((x - 2.0) / 1.5)
         aim = -1.15 * x if name.endswith("_repeater") else 0.24 * x
-        weight *= _smooth((27.0 - abs(z)) / 5.0) / (1.0 + ((z - aim) / np.maximum(2.0, 0.40 * x)) ** 4)
+        weight *= _smooth((27.0 - abs(z)) / 5.0) / (1.0 + _fourth((z - aim) / np.maximum(2.0, 0.40 * x)))
     return uv, weight.astype("f")
 
 
@@ -213,7 +299,7 @@ def _region(tile, j, name):
     return np.s_[a:b, left:right]
 
 
-def _patch(tile, rec, reader, masks, j, name, rig):
+def _plan(tile, rec, masks, j, name, rig):
     import cv2
 
     stream, i = rec.locate(j, name)
@@ -226,7 +312,25 @@ def _patch(tile, rec, reader, masks, j, name, rig):
     xyz = tile.xyz[region]
     if not xyz.size:
         return None
-    uv, weight = _projection(xyz, tile.road.motion, j, name, rig[name], stream.size)
+    local = _local(xyz, tile.road.motion, j)
+    x, z = np.abs(local[..., 0]), local[..., 2]
+    if name == "front":
+        possible = (x < 8.5) & (z > 6) & (z < 29)
+    elif name == "back":
+        possible = (x < 7) & (z < -4) & (z > -16)
+    else:
+        possible = (x > 2) & (abs(z) < 27) & (((local - rig[name].centre) @ rig[name].axes[:, 2]) > 0.25)
+    x, y, w, h = cv2.boundingRect(possible.astype("uint8"))
+    if not w:
+        return None
+    # Retain the full dynamic-mask distance transform and one filter tap.
+    x0, y0 = max(x - 9, 0), max(y - 9, 0)
+    x1, y1 = min(x + w + 9, possible.shape[1]), min(y + h + 9, possible.shape[0])
+    region = np.s_[
+        region[0].start + y0 : region[0].start + y1,
+        region[1].start + x0 : region[1].start + x1,
+    ]
+    uv, weight = _project(local[y0:y1, x0:x1], name, rig[name], stream.size)
     masks.exclude(j, name, uv, weight)
     x, y, w, h = cv2.boundingRect((weight > 0.001).astype("uint8"))
     if not w:
@@ -236,15 +340,38 @@ def _patch(tile, rec, reader, masks, j, name, rig):
     area = np.s_[y0:y1, x0:x1]
     weight = weight[area].copy()
     uv = uv[area] * np.array(stream.size, "f")
-    region = np.s_[region[0].start + y0 : region[0].start + y1, region[1].start + x0 : region[1].start + x1]
-    source = reader.frame(stream, i)
-    # Copy just the sensor rows used by the road. Decoders remain sequential.
-    sy = max(0, int(np.min(uv[..., 1][weight > 0])) - 8)
-    ey = min(source.shape[0], int(np.max(uv[..., 1][weight > 0])) + 10)
-    source = source[sy:ey].copy()
-    uv[..., 1] -= sy
-    color = cv2.remap(source, uv, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    return _Patch(region, uv, weight, source, color, name)
+    region = np.s_[
+        region[0].start + y0 : region[0].start + y1,
+        region[1].start + x0 : region[1].start + x1,
+    ]
+    return stream, i, _Patch(region, uv, weight, None, None, name)
+
+
+def _attach(plans, source):
+    import cv2
+
+    # Keep one shared crop for copies of an exposure used across tile joins.
+    spans = []
+    for patch in plans:
+        y = patch.uv[..., 1][patch.weight > 0]
+        spans.append((max(0, int(y.min()) - 8), min(source.shape[0], int(y.max()) + 10)))
+    base = min(y for y, _ in spans)
+    image = source[base : max(y for _, y in spans)].copy()
+    for patch, (lo, hi) in zip(plans, spans, strict=True):
+        patch.source = image[lo - base : hi - base]
+        patch.uv[..., 1] -= lo
+        patch.color = cv2.remap(
+            patch.source,
+            patch.uv,
+            None,
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+
+
+def _check(cancel):
+    if cancel is not None and cancel.is_set():
+        raise KeyboardInterrupt
 
 
 def _offset(tile, patches):
@@ -355,6 +482,18 @@ def _consensus(patches, shape):
     values = np.zeros((*shape, 5, 3), "uint8")
     for p in patches:
         scores = best[p.region]
+        if (native := _native()) is not None:
+            rows, cols = scores.shape[:2]
+            native.choose(
+                _ptr(scores, np.float32, (rows, cols, 5), rows=True),
+                _ptr(values[p.region], np.uint8, (rows, cols, 5, 3), rows=True),
+                _ptr(p.weight, np.float32, (rows, cols)),
+                _ptr(p.color, np.uint8, (rows, cols, 3)),
+                rows,
+                cols,
+                shape[1],
+            )
+            continue
         slot = scores.argmin(axis=2)
         y, x = np.nonzero(p.weight > scores.min(axis=2))
         if not len(y):
@@ -434,7 +573,7 @@ def _fill(median, top):
     return base
 
 
-def _bake(tile, patches):
+def _bake(tile, patches, pool=None, cancel=None):
     import cv2
 
     shape = tile.xyz.shape[:2]
@@ -452,21 +591,52 @@ def _bake(tile, patches):
     if detail.min() < 1:
         lower = _fill(median, top)
         full[:] = cv2.resize(lower * (1.0 - detail[..., None]), tile.size)
+    selected = []
     for p in patches:
         weight = p.weight * (detail[p.region] / total[p.region])
         x, y, w, h = cv2.boundingRect((weight > 0.003).astype("uint8"))
-        if not w:
-            continue
-        x0, y0 = max(x - 1, 0), max(y - 1, 0)
-        x1, y1 = min(x + w + 1, weight.shape[1]), min(y + h + 1, weight.shape[0])
-        area = np.s_[y0:y1, x0:x1]
-        size = ((x1 - x0) * _STEP, (y1 - y0) * _STEP)
-        uv = cv2.resize(p.uv[area], size)
-        rgb = cv2.remap(p.source, uv, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        alpha = cv2.resize(weight[area], size)
-        x = (p.region[1].start + x0) * _STEP
-        y = (p.region[0].start + y0) * _STEP
-        full[y : y + size[1], x : x + size[0]] += cv2.multiply(rgb, cv2.merge([alpha] * 3), dtype=cv2.CV_32F)
+        if w:
+            selected.append((p, weight, x, y, w, h))
+
+    def paint(first, stop):
+        for p, weight, x, y, w, h in selected:
+            _check(cancel)
+            offset = p.region[0].start
+            a, b = max(y - 1, 0), min(y + h + 1, weight.shape[0])
+            lo, hi = max(a, first - offset), min(b, stop - offset)
+            if lo >= hi:
+                continue
+            x0, y0 = max(x - 1, 0), max(lo - 1, a)
+            x1, y1 = min(x + w + 1, weight.shape[1]), min(hi + 1, b)
+            area = np.s_[y0:y1, x0:x1]
+            size = ((x1 - x0) * _STEP, (y1 - y0) * _STEP)
+            take = slice((lo - y0) * _STEP, (hi - y0) * _STEP)
+            uv = cv2.resize(p.uv[area], size)[take]
+            rgb = cv2.remap(p.source, uv, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            alpha = cv2.resize(weight[area], size)[take]
+            xx = (p.region[1].start + x0) * _STEP
+            yy = (offset + lo) * _STEP
+            dst = full[yy : yy + len(alpha), xx : xx + size[0]]
+            if (native := _native()) is not None:
+                rows, cols = alpha.shape
+                native.overlay(
+                    _ptr(dst, np.float32, (rows, cols, 3), rows=True),
+                    _ptr(rgb, np.uint8, (rows, cols, 3)),
+                    _ptr(alpha, np.float32, (rows, cols)),
+                    rows,
+                    cols,
+                    3 * full.shape[1],
+                )
+            else:
+                dst += cv2.multiply(rgb, cv2.merge([alpha] * 3), dtype=cv2.CV_32F)
+
+    if pool is None:
+        paint(0, len(top))
+    else:
+        mid = len(top) // 2
+        pending = pool.submit(paint, 0, mid)
+        paint(mid, len(top))
+        pending.result()
     # Suppress low-frequency steps in exposure in regions where the front
     # view was blocked. Preserve the high-frequency road surface and paint.
     front = np.zeros(shape, "f")
@@ -496,34 +666,125 @@ def _bake(tile, patches):
     return cv2.convertScaleAbs(full)
 
 
-def _texture(tile, rec, rig, masks):
-    road = tile.road
-    d = road.distance
-    patches = []
-    overlap = round(5 * _PPM / _STEP)
-
+def _extend(tile, overlap):
     extended = copy(tile)
     extended.s = tile.s[0] + np.arange(-overlap, len(tile.s) + overlap) * _STEP / _PPM
-    extended.xyz = road.points(extended.s, tile.x)
-    for name, pitch in (("front", 1.65), ("back", 2.2), ("left_pillar", 2.2), ("right_pillar", 2.2)):
-        # Equal travel intervals keep stops from dominating the estimate. Add
-        # both terminal exposures to handle a short or stationary recording.
-        start = max(0.0, np.floor((tile.a - 34.0 - d[0]) / pitch))
-        end = min(np.ceil((d[-1] - d[0]) / pitch), np.ceil((tile.b + 34.0 - d[0]) / pitch))
-        ids = np.searchsorted(d, d[0] + np.arange(start, end) * pitch).clip(0, len(d) - 1)
-        ids = np.unique(np.r_[0, ids, len(d) - 1]).astype(int)
-        with Reader() as reader:
-            for k in ids:
-                if d[k] < tile.a - 34.0 or d[k] > tile.b + 34.0:
+    extended.xyz = tile.road.points(extended.s, tile.x)
+    return extended
+
+
+def _indices(road, a, b, pitch):
+    d = road.distance
+    # Equal travel intervals keep stops from dominating the estimate. Add
+    # both terminal exposures to handle a short or stationary recording.
+    start = max(0.0, np.floor((a - 34.0 - d[0]) / pitch))
+    end = min(np.ceil((d[-1] - d[0]) / pitch), np.ceil((b + 34.0 - d[0]) / pitch))
+    ids = np.searchsorted(d, d[0] + np.arange(start, end) * pitch).clip(0, len(d) - 1)
+    ids = np.unique(np.r_[0, ids, len(d) - 1]).astype(int)
+    ids = ids[(d[ids] >= a - 34) & (d[ids] <= b + 34)]
+    return road.ids[ids]
+
+
+class _Gather:
+    """Visit overlapping strips in one pass per camera.
+
+    A camera frame needed by two tiles is decoded once. Save only the projected
+    patch and shared sensor rows until the next tile consumes them. At most one
+    asynchronous request is in flight, so teardown never waits on a decode queue.
+    """
+
+    def __init__(self, stack, road, edges, pool, cancel):
+        self.stack, self.pool, self.cancel = stack, pool, cancel
+        self.road, self.edges = road, edges
+        self.overlap = round(5 * _PPM / _STEP)
+        self.extended = {}
+        self.readers = {}
+        self.indices = {}
+        self.saved = [{} for _ in edges[1:]]
+        for name, pitch in (
+            ("front", 1.65),
+            ("back", 2.2),
+            ("left_pillar", 2.2),
+            ("right_pillar", 2.2),
+        ):
+            self.indices[name] = [
+                _indices(road, left, right, pitch) for left, right in zip(edges[:-1], edges[1:], strict=True)
+            ]
+
+    def window(self, k):
+        if k not in self.extended:
+            tile = _Tile(self.road, self.edges[k], self.edges[k + 1])
+            self.extended[k] = (tile, _extend(tile, self.overlap))
+        return self.extended[k]
+
+    def _requests(self, k, rec, masks, rig):
+        for name, samples in self.indices.items():
+            skipped = []
+            for j in samples[k]:
+                _check(self.cancel)
+                if (name, j) in self.saved[k]:
                     continue
-                j = road.ids[k]
-                frame = _patch(extended, rec, reader, masks, j, name, rig)
-                if frame is not None:
-                    patches.append(frame)
+                plan = _plan(self.window(k)[1], rec, masks, j, name, rig)
+                if plan is None:
+                    # Do not read ahead past the last visible patch in this tile.
+                    skipped.append(j)
+                    continue
+                for index in (*skipped, j):
+                    key = name, index
+                    plans = []
+                    for i in range(k, len(samples)):
+                        if i == k:
+                            result = plan if index == j else None
+                        elif not len(samples[i]) or samples[i][0] > index:
+                            break
+                        elif index in samples[i]:
+                            result = _plan(self.window(i)[1], rec, masks, index, name, rig)
+                        else:
+                            continue
+                        self.saved[i][key] = result[-1] if result else None
+                        if result:
+                            stream, frame, patch = result
+                            plans.append(patch)
+                    if plans:
+                        if name not in self.readers:
+                            self.readers[name] = self.stack.enter_context(Reader())
+                        yield self.readers[name], stream, frame, plans
+                skipped.clear()
+
+    def get(self, k, rec, masks, rig):
+        pending = None
+        for reader, stream, index, plans in self._requests(k, rec, masks, rig):
+            if self.pool is None:
+                _attach(plans, reader.frame(stream, index))
+                continue
+            if pending is not None:
+                previous, work = pending
+                _attach(previous, work.result())
+            pending = plans, self.pool.submit(reader.frame, stream, index)
+        if pending is not None:
+            _attach(pending[0], pending[1].result())
+        saved = self.saved[k]
+        patches = []
+        # Preserve evidence and floating-point reduction order, even after overlap.
+        for name, samples in self.indices.items():
+            for j in samples[k]:
+                patch = saved.get((name, j))
+                if patch is not None:
+                    patches.append(patch)
+        saved.clear()
+        return patches
+
+
+def _texture(tile, rec, rig, masks, gather, k):
+    road = tile.road
+    d = road.distance
+    patches = gather.get(k, rec, masks, rig)
+    _, extended = gather.extended.pop(k)
+    overlap = gather.overlap
     offset = _offset(extended, patches)
     patches = _trim(patches, overlap, len(tile.s), offset)
     if any(p.weight.max() > 0.002 for p in patches):
-        image = _bake(tile, patches)
+        image = _bake(tile, patches, gather.pool, gather.cancel)
         if image is not None:
             return image
     # A reversing front-only clip can leave the entire end margin unobserved.
@@ -545,14 +806,17 @@ def _texture(tile, rec, rig, masks):
     return np.full((tile.size[1], tile.size[0], 3), color, np.uint8)
 
 
-def build(rec, motion, observations, start, stop, cache):
+def build(rec, motion, observations, start, stop, cache, *, workers=1, cancel=None):
     """Yield fixed (world positions, triangles, normalized UVs, BGR image) terrain tiles.
 
     The half-open frame interval ends on the next section's exact first row.
     Only true recording ends get an extra margin. No playback camera is needed.
+    Pass workers=2 to overlap decoding and projection and split the final blend
+    into disjoint rows. A set threading.Event in cancel raises KeyboardInterrupt.
     """
     if not 0 <= start < stop <= len(rec.time):
         raise ValueError("invalid terrain frame range")
+    _check(cancel)
     rig = lenses(motion.align)
     for first, end in rec.groups():
         lo, hi = max(start, first), min(stop, end)
@@ -565,7 +829,14 @@ def build(rec, motion, observations, start, stop, cache):
             continue
         masks = _Masks(rec, observations, first, end)
         edges = np.linspace(a, b, 1 + int(np.ceil((b - a) / _MAX_LENGTH)))
-        for left, right in zip(edges[:-1], edges[1:], strict=True):
-            tile = _Tile(road, left, right)
-            image = _texture(tile, rec, rig, masks)
-            yield (*tile.mesh(), image)
+        with ExitStack() as stack:
+            # Close decoders only after the final outstanding request has finished.
+            readers = stack.enter_context(ExitStack())
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if workers > 1 else None
+            gather = _Gather(readers, road, edges, pool, cancel)
+            for k in range(len(edges) - 1):
+                _check(cancel)
+                tile, _ = gather.window(k)
+                image = _texture(tile, rec, rig, masks, gather, k)
+                _check(cancel)
+                yield (*tile.mesh(), image)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import detect, fit, geometry, reconstruct, shape, tracking, transitions
+from . import crossings, detect, fit, geometry, reconstruct, shape, tracking, transitions
 
 
 def key(rec, motion, observations, span):
@@ -91,8 +91,17 @@ def load(path, observations, span):
 
 def solve(rec, motion, observations, span, cache):
     path = cache / "tracks" / (key(rec, motion, observations, span) + ".npz")
-    if path.is_file() and (found := load(path, observations, span)) is not None:
+    # Keep the original metric solve reusable while the occlusion-aware
+    # fit changes. Both layers depend on the exact same measured masks.
+    digest = hashlib.sha256(path.stem.encode())
+    digest.update(Path(crossings.__file__).read_bytes())
+    final = cache / "crossings" / (digest.hexdigest() + ".npz")
+    tracks = load(path, observations, span) if path.is_file() else None
+    if tracks is None:
+        tracks = tracking.solve(rec, motion, observations, span, world=True)
+        save(path, tracks, observations)
+    elif final.is_file() and (found := load(final, observations, span)) is not None:
         return found
-    tracks = tracking.solve(rec, motion, observations, span, world=True)
-    save(path, tracks, observations)
-    return tracks
+    refined = crossings.recover(rec, motion, geometry.lenses(motion.align), observations, tracks)
+    save(final, refined, observations)
+    return refined

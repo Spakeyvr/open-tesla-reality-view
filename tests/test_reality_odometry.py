@@ -65,7 +65,7 @@ def test_sei_stays_authoritative(monkeypatch, tmp_path: Path):
     def fail(*args):
         pytest.fail("visual estimate should not run with full SEI")
 
-    def pairs(rec, cache, span, visual):
+    def pairs(rec, cache, span, visual, *, cancel=None):
         assert not visual
         return np.empty((0, 6))
 

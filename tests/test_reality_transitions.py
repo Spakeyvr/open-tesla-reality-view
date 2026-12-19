@@ -126,3 +126,53 @@ def test_crossing_at_light_keeps_direction_across_blind_angle():
     assert np.max(abs(result.angles - angle)) < 0.24
     assert np.min(np.diff(result.centres[:, 0])) > 0
     assert result.stop == b.stop
+
+
+def test_receding_heavy_vehicle_keeps_measured_end_panel():
+    rec, motion, rig = _scene(17.0)
+    truth = flat(-3.2, 61 + 6.5 * rec.time)
+    obs = _group("front", rig, truth[:, None] + outline(3) * PRIOR[3], range(0, 165, 3))
+    accepted = _part(9, 3, obs[:26], truth, 0.0)
+    (result,) = transitions._tails(rec, motion, rig, obs, [accepted])
+    assert result.uid == accepted.uid and result.stop == obs[-1].index + 1
+    assert np.array_equal(result.centres[: accepted.stop], accepted.centres)
+    assert np.max(abs(result.centres - truth[: result.stop])) < 1
+    # A clock cut or a mask already assigned to a different car prevents continuation.
+    rec.cut[accepted.stop] = True
+    assert transitions._tails(rec, motion, rig, obs, [accepted])[0] is accepted
+    rec.cut[accepted.stop] = False
+    other = _part(7, 3, obs[26:], truth, 0.0)
+    assert transitions._tails(rec, motion, rig, obs, [accepted, other])[0] is accepted
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_hidden_edge_does_not_change_distance_or_body_size(sign):
+    rec, motion, rig = _scene(11.0)
+    truth = flat(0.0, 45 + 5.0 * rec.time)
+    sensor = range(0, 54, 3)
+    photos = _group("front", rig, truth[:, None] + outline(1) * PRIOR[1], sensor, 2)
+    blocker = flat(sign * (2.5 - 1.1 * rec.time), 22.0)
+    front = _group("front", rig, blocker[:, None] + outline(3) * PRIOR[3], sensor)
+    side = 2 if sign > 0 else 0
+    for j, (car, truck) in enumerate(zip(photos, front, strict=True)):
+        width = car.box[2] - car.box[0]
+        # An independently measured larger object covers progressively
+        # more of one flank. Height and the other edge remain measured.
+        fraction = 1.6 - 0.080 * j
+        edge = car.box[2 - side] + sign * width * fraction
+        truck.box[::2] += edge - truck.box[2 - side]
+        if fraction < 1.0:
+            car.box[side] = edge
+        if j >= 16:
+            car.score = 0.24
+    broken = truth.copy()
+    broken[:, 2] += 18.0 * rec.time
+    a = _part(4, 1, photos[:16], broken, 0.0)
+    b = _part(8, 3, front, blocker, 0.0)
+    result, lead = transitions._tails(rec, motion, rig, photos + front, [a, b])
+    assert lead is b and result.uid == a.uid and result.stop == photos[-1].index + 1
+    assert np.array_equal(result.size, a.size)
+    assert np.max(abs(result.centres - truth[: result.stop])) < 1.0
+    assert not np.any(tracking._penetration(result, lead) > 0)
+    # A small rectangle alone is not proof of occlusion.
+    assert transitions._tails(rec, motion, rig, photos + front, [a])[0] is a

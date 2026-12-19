@@ -35,12 +35,14 @@ def flow_pairs(a, b):
     return np.column_stack([p[valid, 0], q[valid, 0]])
 
 
-def correspondences(rec: Recording, cache: Path, span: range, visual: bool):
+def correspondences(rec: Recording, cache: Path, span: range, visual: bool, *, cancel=None):
     import cv2
 
     output = []
     with Reader() as reader:
         for clip in rec.clips:
+            if cancel is not None and cancel.is_set():
+                raise KeyboardInterrupt
             a = clip.first
             stream = clip.streams["front"]
             if a >= span.stop or a + len(stream.pts) <= span.start:
@@ -53,6 +55,8 @@ def correspondences(rec: Recording, cache: Path, span: range, visual: bool):
                 index = -1
                 current = None
                 for i in range(0, len(stream.pts) - step, jump):
+                    if cancel is not None and cancel.is_set():
+                        raise KeyboardInterrupt
 
                     def grey(j, stream=stream):
                         rgb = reader.frame(stream, j)
@@ -222,7 +226,7 @@ def calibrate(matches, pos, angle):
     return solution.x
 
 
-def estimate(rec: Recording, cache: Path, span: range) -> Motion:
+def estimate(rec: Recording, cache: Path, span: range, *, cancel=None) -> Motion:
     n = len(rec.time)
     dt = np.diff(rec.time, prepend=rec.time[0])
     dt[rec.cut] = 0
@@ -243,7 +247,7 @@ def estimate(rec: Recording, cache: Path, span: range) -> Motion:
     # A trimmed movie still needs motion in earlier and later camera files for
     # tracking and disocclusion. Missing poses would collapse those files to a
     # standstill, bringing an unbounded number of frames into the spatial window.
-    matches = correspondences(rec, cache, range(n) if visual.any() else span, visual.any())
+    matches = correspondences(rec, cache, range(n) if visual.any() else span, visual.any(), cancel=cancel)
     if visual.any():
         v, s = fallback(matches, rec, lenses(START)["front"])
         speed[visual], turn[visual] = v[visual], s[visual]

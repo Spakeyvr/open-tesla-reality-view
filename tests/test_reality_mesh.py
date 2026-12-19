@@ -299,3 +299,97 @@ def test_unobserved_pickup_cab_uses_measured_paint_and_separate_window(tmp_path)
     assert np.ptp(section[:, u]) > 40
     assert section[v, u - w // 6] < section[v, u + w // 7] * 0.55
     assert texture.texture_path(tmp_path, track, [], 512) != texture.texture_path(tmp_path, _track(1), [], 512)
+
+
+def test_contour_crop_retains_sensor_coordinates():
+    from scipy.ndimage import gaussian_filter1d
+
+    mask = np.zeros((152, 270), bool)
+    mask[57:110, 82:133] = True
+    mask[94:117, 129:146] = True
+    mask[:, 90:93] = False
+    mask[0, 149] = True
+    lo, hi = texture._bounds(mask)
+    np.testing.assert_array_equal(lo, [82, 0])
+    np.testing.assert_array_equal(hi, [149, 116])
+    x = np.arange(mask.shape[1])
+    keep = mask.any(axis=0)
+    full = mask.argmax(axis=0), len(mask) - 1 - mask[::-1].argmax(axis=0)
+    for result, values in zip(texture._column_extents(mask, lo, hi), full, strict=True):
+        expected = gaussian_filter1d(np.interp(x, x[keep], values[keep]), max(0.7, keep.sum() * 0.019))
+        np.testing.assert_array_equal(result, expected)
+
+
+def test_separate_decoders_share_one_ordered_bake(monkeypatch, tmp_path):
+    from threading import Barrier, get_ident
+
+    track = _track()
+    start = Barrier(2, timeout=5)
+    calls = {}
+    closed = []
+    consumer = get_ident()
+
+    class FakeReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            closed.append(self)
+
+        def frame(self, stream, i):
+            if self not in calls:
+                calls[self] = []
+                start.wait()
+            calls[self].append((stream.path, i))
+            return i
+
+    class View:
+        def load(self, frame, *, ambient):
+            self.image = (frame, ambient)
+
+    views = [View() for _ in range(3)]
+    files = [SimpleNamespace(path=p) for p in ("a.mp4", "b.mp4")]
+    todo = [
+        (files[s], i, view, track, k == 0)
+        for k, (view, (s, i)) in enumerate(zip(views, [(0, 8), (1, 3), (0, 2)], strict=True))
+    ]
+    baked = []
+
+    def bake(t, photos, res, path):
+        assert get_ident() == consumer
+        baked.append((t.uid, [v.image for v in photos], res, path))
+
+    monkeypatch.setattr(texture, "Reader", FakeReader)
+    monkeypatch.setattr(texture, "bake", bake)
+    texture._prepare_atlases(todo, {track.uid: [3, views]}, {track.uid: (tmp_path, 112)})
+    assert sorted(calls.values()) == [[("a.mp4", 2), ("a.mp4", 8)], [("b.mp4", 3)]]
+    assert set(closed) == set(calls)
+    assert baked == [(track.uid, [(8, True), (3, False), (2, False)], 112, tmp_path)]
+    assert all(v.image is None for v in views)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_decode_or_bake_failure_closes_producers(monkeypatch, tmp_path, interrupt):
+    stream = SimpleNamespace(path="a.mp4")
+    closed = []
+
+    def read(self, stream, i):
+        if not interrupt:
+            raise OSError("decoding failed")
+        return i
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(texture.Reader, "frame", read)
+    monkeypatch.setattr(texture.Reader, "close", lambda self: closed.append(self))
+    monkeypatch.setattr(texture, "bake", stop)
+    todo, pending, paths = [], {}, {}
+    for uid in range(48):
+        view = SimpleNamespace(load=lambda frame, ambient: None)
+        todo.append((stream, uid, view, SimpleNamespace(uid=uid), True))
+        pending[uid] = [1, [view]]
+        paths[uid] = (tmp_path, 112)
+    with pytest.raises(KeyboardInterrupt if interrupt else OSError):
+        texture._prepare_atlases(todo, pending, paths)
+    assert len(closed) == 1

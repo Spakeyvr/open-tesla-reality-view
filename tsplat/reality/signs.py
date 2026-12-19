@@ -10,7 +10,9 @@ Only the best independently supported exposure supplies pixels to that plane.
 import hashlib
 import json
 import tempfile
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Event
 from typing import NamedTuple
 
 import numpy as np
@@ -41,6 +43,50 @@ class _Exposure(NamedTuple):
     post: float
 
 
+def _correlation(small, radii):
+    """Normalized diamond correlation via one shared tilted summed-area table.
+
+    The square surrounding a template is for normalization. Its central
+    diamond supplies the sum of all foreground pixels. The two side vertices
+    of the *inclusive* diamond are half way between pixel centres, so their
+    prefix sums interleave the integer ones: adjacent half-step triangles
+    together have the same sum as the adjacent integer triangles.
+    """
+    import cv2
+
+    h, w = small.shape
+    total, squared, tilted = cv2.integral3(small)
+    cone = tilted[1:, 1:]
+    half = cone[:, :-1] + cone[:, 1:]
+    half[1::2] *= -1
+    np.cumsum(half, axis=0, out=half)
+    half[1::2] *= -1
+    for radius in radii:
+        pad = radius + 2
+        side = pad * 2 + 1
+        if side > min(h, w):
+            continue
+        diamond = (
+            cone[pad + radius : h - pad + radius, pad : w - pad]
+            + cone[pad - radius - 1 : h - pad - radius - 1, pad : w - pad]
+            - half[pad - 1 : h - pad - 1, pad - radius - 1 : w - pad - radius - 1]
+            - half[pad - 1 : h - pad - 1, pad + radius : w - pad + radius]
+        )
+        window = total[side:, side:] + total[:-side, :-side] - total[:-side, side:] - total[side:, :-side]
+        energy = squared[side:, side:] + squared[:-side, :-side] - squared[:-side, side:] - squared[side:, :-side]
+        count = side**2
+        filled = 2 * radius * (radius + 1) + 1
+        weight = filled * (1 - filled / count)
+        num = cv2.addWeighted(diamond, 1, window, -filled / count, 0, dtype=cv2.CV_32F)
+        variance = cv2.addWeighted(
+            energy, weight, cv2.multiply(window, window, dtype=cv2.CV_64F), -weight / count, 0, dtype=cv2.CV_32F
+        )
+        # Uniform areas have zero normalized response.
+        np.maximum(variance, 1, out=variance)
+        out = cv2.divide(num, cv2.sqrt(variance))
+        yield radius, out
+
+
 def _diamonds(mask):
     """Match the geometry directly even when low contrast breaks up the outer contour."""
     import cv2
@@ -49,15 +95,23 @@ def _diamonds(mask):
     ratio = width / mask.shape[1]
     small = cv2.resize(mask, (width, round(len(mask) * ratio)), interpolation=cv2.INTER_AREA)
     matches = []
-    for radius in (5, 7, 10, 14, 20, 28, 40):
+    for radius, response in _correlation(small, (5, 7, 10, 14, 20, 28, 40)):
         pad = radius + 2
-        y, x = np.mgrid[-pad : pad + 1, -pad : pad + 1]
-        template = ((abs(x) + abs(y)) <= radius).astype(np.uint8) * 255
-        if np.any(np.array(template.shape) > small.shape):
+        if response.max() < 0.59999:
             continue
-        response = cv2.matchTemplate(small, template, cv2.TM_CCOEFF_NORMED)
-        peaks = (response > 0.60) & (response >= cv2.dilate(response, np.ones((radius, radius), np.uint8)))
-        for v, u in np.argwhere(peaks):
+        kernel = np.ones((radius, radius), np.uint8)
+        peaks = (response >= 0.59999) & (response >= cv2.dilate(response, kernel) - 1e-5)
+        ids = np.flatnonzero(peaks)
+        scores = np.sort(response.ravel()[ids])
+        # Preserve the original tie-break at a numerical near-tie. A one
+        # pixel shift of even an unused proposal could reorder equal-size
+        # seeds later in the depth search.
+        if scores[0] <= 0.60001 or (len(scores) > 1 and np.diff(scores).min() < 1e-5):
+            y, x = np.mgrid[-pad : pad + 1, -pad : pad + 1]
+            template = ((abs(x) + abs(y)) <= radius).astype(np.uint8) * 255
+            response = cv2.matchTemplate(small, template, cv2.TM_CCOEFF_NORMED)
+            ids = np.flatnonzero((response > 0.60) & (response >= cv2.dilate(response, kernel)))
+        for v, u in zip(*np.unravel_index(ids, response.shape), strict=True):
             q = np.array([[0, -radius], [radius, 0], [0, radius], [-radius, 0]]) + [u + pad, v + pad]
             matches.append((response[v, u], ((q + 0.5) / ratio - 0.5)))
     taken = []
@@ -177,7 +231,12 @@ def _detect(bgr):
     return np.array(out).reshape(-1, 10)
 
 
-def _scan(front, cache, first=0, last=None):
+def _checkpoint(cancel):
+    if cancel is not None and cancel():
+        raise CancelledError("road sign analysis cancelled")
+
+
+def _scan(front, cache, first=0, last=None, cancel=None):
     import cv2
 
     step = max(1, round(float(front.fps) / 10))
@@ -190,6 +249,7 @@ def _scan(front, cache, first=0, last=None):
     chunks = []
     try:
         for i in range(last):
+            _checkpoint(cancel)
             if not cap.grab():
                 raise ValueError(f"Cannot decode {front.path.name}")
             if i < first or i % step:
@@ -256,7 +316,7 @@ def _fit(rows, motion, cam, shape, point):
     return p, np.median(err, axis=1)
 
 
-def _solve(rows, motion, cam, shape, fps):
+def _solve(rows, motion, cam, shape, fps, cancel=None):
     # Seed with near, large panels. Sweep candidate depths along the
     # observation ray; select at most one consistent detection per frame.
     i = rows[:, 0].astype(int)
@@ -268,6 +328,7 @@ def _solve(rows, motion, cam, shape, fps):
     approximate = origins[:, 1] - motion.pos[i, 1] + rays[:, 1] * shape[0] * cam.f * 1.25 / size
     used = (rows[:, 2] == 1) & ((approximate < 1.25) | (approximate > 5.0))
     for k in np.argsort(-size):
+        _checkpoint(cancel)
         if used[k] or size[k] < 70:
             continue
         same = (rows[:, 1] == rows[k, 1]) & (rows[:, 2] == rows[k, 2])
@@ -398,27 +459,29 @@ def _texture(image, q, kind, color, width, height):
     return np.dstack([texture, alpha]), score, coverage, detail
 
 
-def _exposures(front, requests, offset):
-    """Read the selected front exposures in one ordered pass."""
+def _exposures(front, requests, offset, cancel=None):
+    """Use timestamp-verified seeks across gaps in the close observations."""
     import cv2
 
-    cap = cv2.VideoCapture(str(front.path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
-    try:
-        j = -1
+    from .recording import Reader
+
+    # Reader decodes variable-rate clips sequentially to preserve exact
+    # exposure indices. Poll during long gaps as well as requested frames.
+    seekable = hasattr(cv2, "CAP_PROP_PTS") and np.allclose(
+        front.pts, np.arange(len(front.pts)) / float(front.fps), atol=1e-6, rtol=0
+    )
+    with Reader() as reader:
         for index in sorted(requests):
-            while j < index - offset:
-                if not cap.grab():
-                    raise ValueError(f"Cannot decode {front.path.name}")
-                j += 1
-            ok, bgr = cap.retrieve()
-            if not ok:
-                raise ValueError(f"Cannot decode {front.path.name}")
-            yield index, bgr
-    finally:
-        cap.release()
+            _checkpoint(cancel)
+            target = int(index - offset)
+            if not seekable:
+                while target - reader.i > 48:
+                    reader.frame(front, reader.i + 48)
+                    _checkpoint(cancel)
+            yield index, reader.frame(front, target)
 
 
-def _collect(clip, motion, cam, seeds, end=None):
+def _collect(clip, motion, cam, seeds, end=None, cancel=None):
     from collections import defaultdict
 
     front = clip.streams["front"]
@@ -439,7 +502,8 @@ def _collect(clip, motion, cam, seeds, end=None):
                 continue
             requests[j].append((k, q, kind, color))
     groups = defaultdict(list)
-    for i, img in _exposures(front, requests, clip.first):
+    for i, img in _exposures(front, requests, clip.first, cancel):
+        _checkpoint(cancel)
         for k, q, kind, color in requests[i]:
             width, height = seeds[k][0][3:5]
             if kind:
@@ -701,9 +765,9 @@ def _unique(results):
         yield panel, png
 
 
-def _extract(clip, motion, cam, cache, boxes, cuts):
+def _extract(clip, motion, cam, cache, boxes, cuts, cancel=None):
     front = clip.streams["front"]
-    rows = _scan(front, cache)
+    rows = _scan(front, cache, 0, None, cancel)
     rows[:, 0] += clip.first
     # Discard detections on moving objects such as a vehicle's livery.
     centers = rows[:, 3:].reshape(-1, 4, 2).mean(axis=1) / front.size
@@ -718,18 +782,19 @@ def _extract(clip, motion, cam, cache, boxes, cuts):
         domain = rows[keep & (rows[:, 0] >= start) & (rows[:, 0] < end)]
         if len(domain) < 6:
             continue
-        seeds = list(_solve(domain, motion, cam, front.size, float(front.fps)))
+        seeds = list(_solve(domain, motion, cam, front.size, float(front.fps), cancel))
         if not seeds:
             continue
-        groups = _collect(clip, motion, cam, seeds, end)
+        groups = _collect(clip, motion, cam, seeds, end, cancel)
         for k, group in groups.items():
+            _checkpoint(cancel)
             result = _panel(group, seeds[k][0][:3], motion, cam, front.size, (start, end))
             if result is not None:
                 results.append(result)
     return results
 
 
-def _cached(clip, motion, cam, root, boxes, cuts):
+def _cached(clip, motion, cam, root, boxes, cuts, cancel=None):
     """Reuse triangulation only with the same observations and refined rig."""
     front = clip.streams["front"]
     first = clip.first
@@ -746,7 +811,7 @@ def _cached(clip, motion, cam, root, boxes, cuts):
         with np.load(file, allow_pickle=False) as data:
             records = json.loads(str(data["records"]))
             return [(score, panel, data[str(k)]) for k, (score, panel) in enumerate(records)]
-    results = _extract(clip, motion, cam, root, boxes, cuts)
+    results = _extract(clip, motion, cam, root, boxes, cuts, cancel)
     records = json.dumps([(score, panel) for score, panel, png in results], allow_nan=False)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         staged = Path(tmp) / "panels.npz"
@@ -864,17 +929,22 @@ def _complete_faces(panels, rec, motion, cam):
             yield a
 
 
-def build(folder, rec, motion, observations, span, cache):
+def build(folder, rec, motion, observations, span, cache, *, workers=2, cancel=None):
     """Write observed sign textures and return JSON-ready Three coordinates.
 
     A centred, vertical XY plane uses +Z normal and +Y up, with width and
     height measured between opposite extrema, including for a diamond.
     Frame is the absolute exposure index, and post is the ground point when
     a support can be measured. No texture is animated or synthesized.
-    """
-    import cv2
 
+    Up to three clips run concurrently. Configure global OpenCV thread limits
+    before scheduling. An optional threading.Event requests cancellation,
+    raising concurrent.futures.CancelledError once workers have stopped.
+    """
     from .poses import _boxes
+
+    check = cancel.is_set if cancel is not None else None
+    _checkpoint(check)
 
     root = Path(cache) / "signs"
     root.mkdir(exist_ok=True, parents=True)
@@ -883,22 +953,41 @@ def build(folder, rec, motion, observations, span, cache):
     cam = lenses(motion.align)["front"]
     boxes = _boxes(observations)
     results = []
-    threads = cv2.getNumThreads()
-    try:
-        cv2.setNumThreads(1)
-        for clip in rec.clips:
-            if clip.first >= span.stop or clip.first + len(clip.streams["front"].pts) <= span.start:
-                continue
-            cuts = rec.cut[clip.first : clip.first + len(clip.streams["front"].pts)]
-            results.extend(_cached(clip, motion, cam, root, boxes, cuts))
-    finally:
-        cv2.setNumThreads(threads)
+    stop = Event()
+
+    def stopped():
+        return stop.is_set() or (cancel is not None and cancel.is_set())
+
+    def measure(clip):
+        _checkpoint(stopped)
+        cuts = rec.cut[clip.first : clip.first + len(clip.streams["front"].pts)]
+        return _cached(clip, motion, cam, root, boxes, cuts, stopped)
+
+    clips = [c for c in rec.clips if c.first < span.stop and c.first + len(c.streams["front"].pts) > span.start]
+    # One decoder per clip. Keep result order fixed and stop outstanding
+    # workers before closing the caller's recording or staging area.
+    if workers <= 1 or len(clips) < 2:
+        for clip in clips:
+            results.extend(measure(clip))
+    else:
+        ordered = [None] * len(clips)
+        with ThreadPoolExecutor(max_workers=min(3, workers), thread_name_prefix="signs") as pool:
+            try:
+                pending = {pool.submit(measure, clip): k for k, clip in enumerate(clips)}
+                for future in as_completed(pending):
+                    ordered[pending[future]] = future.result()
+            finally:
+                stop.set()
+        for part in ordered:
+            results.extend(part)
+    _checkpoint(check)
     panels = []
     for start, end in rec.groups():
         if start >= span.stop or end <= span.start:
             continue
         trip = [r for r in results if start <= r[1]["frame"] < end]
         for panel, png in _complete_faces(_unique(trip), rec, motion, cam):
+            _checkpoint(check)
             # Derive the output filename again, never trust cached paths.
             panel["texture"] = "sign-" + hashlib.sha256(png).hexdigest()[:20] + ".png"
             (folder / panel["texture"]).write_bytes(png.tobytes())

@@ -181,3 +181,62 @@ def test_front_only_static_pose_and_interrupt_release_reader(monkeypatch, tmp_pa
     with pytest.raises(KeyboardInterrupt):
         next(terrain.build(rec, motion, [], 0, 1, tmp_path))
     assert closed == [True]
+
+
+def test_decoder_overlap_matches_serial_and_does_not_repeat_frames(tmp_path, monkeypatch):
+    rec, motion = drive(100, 1.1)
+    stream = SimpleNamespace(size=(320, 204))
+    rec.locate = lambda i, name: (stream, i) if name == "front" else (None, -1)
+    frames, closed = [], []
+    y, x = np.mgrid[:204, :320]
+    pattern = (x + y + np.arange(3)[:, None, None] * 19).transpose(1, 2, 0).astype("uint8")
+
+    class Reader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            closed.append(True)
+
+        def frame(self, stream, i):
+            frames.append(i)
+            return pattern + np.uint8(i)
+
+    monkeypatch.setattr(terrain, "Reader", Reader)
+    monkeypatch.setattr(terrain, "_PPM", 16)
+    fast = list(terrain.build(rec, motion, [], 25, 82, tmp_path, workers=2))
+    assert len(fast) == 2 and frames == sorted(set(frames))
+    assert closed == [True]
+    frames.clear()
+    monkeypatch.setattr(terrain, "_native", lambda: None)
+    reference = list(terrain.build(rec, motion, [], 25, 82, tmp_path))
+    assert len(reference) == len(fast)
+    for result, baseline in zip(fast, reference, strict=True):
+        for lhs, rhs in zip(result, baseline, strict=True):
+            np.testing.assert_array_equal(lhs, rhs)
+
+
+def test_external_cancel_releases_pending_reader(tmp_path, monkeypatch):
+    from threading import Event
+
+    rec, motion = drive(100)
+    stream = SimpleNamespace(size=(320, 204))
+    rec.locate = lambda i, name: (stream, i) if name == "front" else (None, -1)
+    cancel = Event()
+    closed = []
+
+    class Reader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            closed.append(True)
+
+        def frame(self, stream, i):
+            cancel.set()
+            return np.zeros((204, 320, 3), "uint8")
+
+    monkeypatch.setattr(terrain, "Reader", Reader)
+    with pytest.raises(KeyboardInterrupt):
+        next(terrain.build(rec, motion, [], 30, 80, tmp_path, workers=2, cancel=cancel))
+    assert closed == [True]

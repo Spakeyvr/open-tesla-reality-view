@@ -39,7 +39,7 @@ def _track(a, b, boxes):
     return np.column_stack([p[keep, 0], q[keep, 0]])
 
 
-def _pairs(rec, boxes, cache):
+def _pairs(rec, boxes, cache, *, cancel=None):
     import cv2
 
     step = max(1, round(float(rec.fps) / 12))
@@ -63,6 +63,8 @@ def _pairs(rec, boxes, cache):
                 previous = None
                 chunks = []
                 for k, i in enumerate(indices):
+                    if cancel is not None and cancel.is_set():
+                        raise KeyboardInterrupt
                     rgb = reader.frame(front, int(i))
                     gray = cv2.cvtColor(cv2.resize(rgb, SHAPE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
                     if previous is not None:
@@ -128,17 +130,21 @@ def _increment(p, q, ds, prior, lever):
     return delta
 
 
-def _measure(rec, motion, pairs):
+def _measure(rec, motion, pairs, cancel=None):
     lens = lenses(motion.align)["front"]
     lever = lens.centre + [0, 0, 1.4]
     records = []
     group = np.cumsum(rec.cut)
     for chunk in pairs:
+        if cancel is not None and cancel.is_set():
+            raise KeyboardInterrupt
         if not len(chunk):
             continue
         rays = lens.rays(chunk[:, 2:].reshape(-1, 2), SHAPE).reshape(-1, 2, 3)
         starts = np.r_[0, np.flatnonzero(np.diff(chunk[:, 0])) + 1]
         for lo, hi in zip(starts, np.r_[starts[1:], len(chunk)], strict=True):
+            if cancel is not None and cancel.is_set():
+                raise KeyboardInterrupt
             i, j = map(int, chunk[lo, :2])
             dt = rec.time[j] - rec.time[i]
             ds = motion.distance[j] - motion.distance[i]
@@ -219,7 +225,7 @@ def _compose(rec, motion, edges):
     return result
 
 
-def refine(rec, motion, observations, cache):
+def refine(rec, motion, observations, cache, *, cancel=None):
     """Return a separate metric Motion with local-to-world rotation per frame."""
     root = Path(cache) / "poses"
     root.mkdir(exist_ok=True, parents=True)
@@ -239,7 +245,7 @@ def refine(rec, motion, observations, cache):
             result = replace(motion, pos=data["pos"], angle=data["angle"])
             result.basis = data["basis"]
             return result
-    edges = _measure(rec, motion, _pairs(rec, boxes, root))
+    edges = _measure(rec, motion, _pairs(rec, boxes, root, cancel=cancel), cancel)
     result = _compose(rec, motion, edges)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         staged = Path(tmp) / "poses.npz"

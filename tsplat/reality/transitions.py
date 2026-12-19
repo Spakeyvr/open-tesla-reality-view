@@ -343,7 +343,7 @@ def reconcile(rec, motion, rig, observations, tracks):
             if result is not None and _clear(result, [other for uid, other in known.items() if uid != t.uid]):
                 known[t.uid] = result
                 used.update(id(o) for o in result.observations)
-    return list(known.values())
+    return _tails(rec, motion, rig, observations, list(known.values()))
 
 
 def _emerging(track, observations, used, rec, motion, lens):
@@ -426,3 +426,240 @@ def _emerging(track, observations, used, rec, motion, lens):
         opacity=np.r_[track.opacity, np.ones(len(loc) - 1)],
         observations=track.observations + group,
     )
+
+
+def _tails(rec, motion, rig, observations, tracks):
+    """Check only the front tracks at risk of a range cutoff or a shared edge."""
+    known = {t.uid: t for t in tracks}
+    by_frame = {}
+    for o in observations:
+        if o.camera == "front" and o.label in tr.CAR_CLASSES and o.score >= 0.20:
+            by_frame.setdefault(o.index, []).append(o)
+    indices = np.array(sorted(by_frame))
+    used = {id(o): t.uid for t in tracks for o in t.observations if o.camera == "front"}
+
+    def following(start):
+        for i in indices[np.searchsorted(indices, start) :]:
+            yield i, by_frame[i]
+
+    for t in tracks:
+        if t.roof_only or len(t.observations) < 8 or t.observations[-1].camera != "front":
+            continue
+
+        if t.kind in (3, 4) and t.centres[-1, 2] > 55:
+            result = _receding(t, following(t.stop), used, rig, rec, motion)
+        elif (
+            t.kind <= 2
+            and rec.time[t.stop - 1] - rec.time[t.first] < 2.5
+            and all(o.camera == "front" for o in t.observations)
+        ):
+            result = _shared_edge(t, by_frame, following(t.stop), used, known, rig["front"], rec, motion)
+        else:
+            continue
+        if result is None or not _clear(
+            result, [p for uid, p in known.items() if uid != t.uid and p.first < result.stop and p.stop > result.first]
+        ):
+            continue
+        known[t.uid] = result
+        used.update((id(o), t.uid) for o in result.observations[len(t.observations) :])
+    return list(known.values())
+
+
+def _receding(track, following, used, rig, rec, motion):
+    """Continue a departing box body using its own measured end-panel scale.
+
+    Far from the cameras, the bottom of a small mask gives little information
+    about range. Calibrate both angular spans on the end of the accepted track
+    and follow their change only while there is a continuous series of masks.
+    """
+    from .fit import _smooth_cab
+
+    group = track.observations[-12:]
+    prefix = len(group)
+    shape = group[-1].shape
+    if any(o.camera != "front" or o.shape != shape for o in group) or track.stop - 1 != group[-1].index:
+        return
+    anchor = np.array([o.index for o in group]) - track.first
+    centres = track.centres[anchor]
+    if centres[-1, 2] - centres[0, 2] < 0.6 or np.min(np.cos(track.angles[anchor])) < 0.97:
+        return
+    if tr._truncated(np.array([o.box for o in group]), shape).any():
+        return
+    for i, rows in following:
+        prev, last = group[-3], group[-1]
+        dt = rec.time[i] - rec.time[last.index]
+        if dt > 0.36 or rec.cut[last.index + 1 : i + 1].any():
+            break
+        delta = (last.box - prev.box) * min(1.7, dt / (rec.time[last.index] - rec.time[prev.index]))
+        proposals = [(tr._image_cost(last, o, dt, delta), o) for o in rows if o.shape == shape and o.score >= 0.40]
+        if not proposals:
+            continue
+        cost, o = min(proposals, key=lambda pair: pair[0])
+        if cost > 0.75:
+            continue
+        if id(o) in used or tr._truncated(o.box[None], shape).any() or o.box[2] - o.box[0] < 0.013 * shape[0]:
+            break
+        group.append(o)
+    tail = group[prefix:]
+    if len(tail) < 8 or np.mean([o.label != 2 for o in tail]) < 0.7 or np.median([o.score for o in tail]) < 0.65:
+        return
+
+    lens = rig["front"]
+    box = np.array([o.box for o in group])
+    mid = (box[:, :2] + box[:, 2:]) * 0.5
+    horizontal = lens.rays(np.stack([box[:, ::2], np.repeat(mid[:, 1:2], 2, axis=1)], axis=-1), shape)
+    vertical = lens.rays(np.stack([np.repeat(mid[:, :1], 2, axis=1), box[:, 1::2]], axis=-1), shape)
+    slopes = horizontal[:, :, 0] / horizontal[:, :, 2]
+    spans = np.column_stack([np.ptp(slopes, axis=1), np.ptp(vertical[:, :, 1] / vertical[:, :, 2], axis=1)])
+    offset = lens.centre[2] + track.size[2] * 0.5
+    scale = np.median(spans[:prefix] * (centres[:, 2:] - offset), axis=0)
+    ranges = scale / spans
+    if np.quantile(abs(ranges[:, 0] / ranges[:, 1] - 1), 0.9) > 0.20:
+        return
+    depth = ranges.mean(axis=1)
+    x = lens.centre[0] + depth * slopes.mean(axis=1)
+    x += np.median(centres[:, 0] - x[:prefix])
+    measured = np.column_stack([x, depth + offset])
+    sigma = np.column_stack([0.04 + 0.0015 * depth, 0.1 + 0.00065 * depth**2])
+    measured[:prefix] = centres[:, [0, 2]]
+    sigma[:prefix] = [0.01, 0.035]
+    times = rec.time[[o.index for o in group]]
+    fitted = _smooth_cab(times, measured, sigma, np.zeros(len(group), bool), np.zeros(2))
+    frames = np.arange(track.stop - 1, tail[-1].index + 1)
+    smooth = CubicSpline(times, fitted, bc_type="natural")(rec.time[frames])
+    loc = flat(smooth[:, 0], smooth[:, 1])
+    velocity = np.gradient(motion.to_world(loc, frames), rec.time[frames], axis=0)
+    angle = np.unwrap(np.arctan2(velocity[:, 0], velocity[:, 2]) - motion.angle[frames])
+    if np.max(abs(angle)) > 0.32 or np.linalg.norm(loc[0] - centres[-1]) > 0.2 or np.min(loc[:, 2]) < 45:
+        return
+    extension = replace(
+        track, first=int(frames[0]), centres=loc, angles=angle, opacity=np.ones(len(loc)), observations=tail
+    )
+    if not _supported(extension, rig, rec, motion):
+        return
+    return replace(
+        track,
+        centres=np.vstack((track.centres, loc[1:])),
+        angles=np.r_[track.angles, angle[1:]],
+        opacity=np.r_[track.opacity, np.ones(len(loc) - 1)],
+        observations=track.observations + tail,
+    )
+
+
+def _shared_edge(track, by_frame, following, used, known, lens, rec, motion):
+    """Treat the disappearing side of a car as a bound, not a measured flank."""
+    from scipy.optimize import least_squares
+
+    group = track.observations
+    box = np.array([o.box for o in group])
+    width, height = (box[:, 2:] - box[:, :2]).T
+    if (
+        width[-1] > 0.65 * np.quantile(width, 0.8)
+        or height[-1] < 0.76 * np.median(height)
+        or track.centres[-1, 2] < 1.22 * track.centres[0, 2]
+    ):
+        return
+    shape = group[-1].shape
+    if any(o.shape != shape for o in group) or tr._truncated(box[-1:], shape).any():
+        return
+    tolerance = 0.004 * shape[0]
+
+    def touching(o, other, side):
+        return (
+            abs(o.box[side] - other.box[2 - side]) < tolerance and other.box[1] < o.box[1] and other.box[3] > o.box[3]
+        )
+
+    # The same independently fitted foreground body must occlude the car
+    # throughout the loss of width. Require intact views before contact.
+    last = group[-1]
+    matches = [
+        (used[id(o)], side)
+        for o in by_frame.get(last.index, [])
+        for side in (0, 2)
+        if id(o) in used and touching(last, o, side)
+    ]
+    if len(matches) != 1:
+        return
+    blocker, side = matches[0]
+    sections = {o.index: o for o in known[blocker].observations if o.camera == "front"}
+    contact = np.array([o.index in sections and touching(o, sections[o.index], side) for o in group])
+    clipped = tr._truncated(box, shape)
+    clipped[:, side] |= contact
+    if contact[-5:].sum() < 4 or (~clipped.any(axis=1)).sum() < 2:
+        return
+    steps = np.array([o.index for o in group])
+    start = steps[0]
+    heading = motion.angle[start]
+    alpha = np.median(np.unwrap(track.angles[steps - track.first] + motion.angle[steps] - heading))
+    body = outline(track.kind) * track.size
+
+    def pose(p, i):
+        x, z, speed, theta = p
+        d = speed * (rec.time[i] - rec.time[start])
+        world = motion.pos[start] + yaw(flat(x + d * np.sin(theta), z + d * np.cos(theta)), heading)
+        loc = motion.relative(world, i)
+        loc[:, 1] = 0
+        return loc, heading + theta - motion.angle[i]
+
+    def project(p, i):
+        loc, angles = pose(p, i)
+        return tr._project(lens, shape, yaw(body[None], angles[:, None]), loc)
+
+    def errors(p):
+        diff = tr._residual(project(p, steps), box, clipped)
+        # Height is more reliable than absolute vertical position on a grade.
+        return np.r_[
+            (diff[:, ::2] / 2).ravel(),
+            (diff[:, 3] - diff[:, 1]) / 2,
+            (diff[:, 3] + diff[:, 1]) * 0.05,
+            (p[-1] - alpha) / 0.2,
+        ]
+
+    x, z = track.centres[start - track.first, [0, 2]]
+    if not 10 < z < 120 or abs(x) >= 55:
+        return
+    solution = least_squares(
+        errors,
+        [x, z, 12.0, alpha],
+        bounds=([-55, 10, 0.5, alpha - 0.6], [55, 120, 45, alpha + 0.6]),
+        loss="soft_l1",
+        max_nfev=30,
+    )
+    p = solution.x
+    diff = abs(tr._residual(project(p, steps), box, clipped)) / height[:, None]
+    if not solution.success or np.quantile(diff[:, ::2], 0.9) > 0.10 or np.quantile(diff[:, 1::2], 0.9) > 0.24:
+        return
+    lead = known[blocker]
+    loc, _ = pose(p, steps[contact])
+    if np.any(loc[:, 2] - lead.centres[steps[contact] - lead.first, 2] < 0.5 * (track.size[2] + lead.size[2])):
+        return
+
+    # A thin sliver below the normal detection threshold can confirm the
+    # final exposure, but only when both the free and shared edges agree.
+    tail = []
+    end = track.stop - 1
+    for i, rows in following:
+        if (
+            i not in sections
+            or rec.time[i] - rec.time[end] > 0.16
+            or rec.time[i] - rec.time[last.index] > 0.45
+            or rec.cut[end + 1 : i + 1].any()
+        ):
+            break
+        pred = project(p, np.array([i]))[0]
+        candidates = [
+            o
+            for o in rows
+            if id(o) not in used
+            and o.shape == shape
+            and touching(o, sections[i], side)
+            and abs(o.box[2 - side] - pred[2 - side]) < 0.11 * height[-1]
+            and np.max(abs(o.box[1::2] - pred[1::2])) < 0.28 * height[-1]
+        ]
+        if len(candidates) != 1:
+            break
+        tail.append(candidates[0])
+        end = i
+    frames = np.arange(track.first, end + 1)
+    loc, angles = pose(p, frames)
+    return replace(track, centres=loc, angles=angles, opacity=np.ones(len(loc)), observations=group + tail)

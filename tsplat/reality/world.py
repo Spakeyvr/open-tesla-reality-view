@@ -10,7 +10,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from .. import splats
-from . import capture, chase, contrast
+from . import capture, chase, contrast, support
 from .survey import TO_SCENE
 
 
@@ -36,7 +36,9 @@ def point_data(ply, offset, motion, interval, *, white=None):
     good &= np.linalg.norm(quat, axis=1) > 0.001
     # Distance along the path for streaming. Every point belongs to one fixed tile.
     chainage = motion.distance[idx[which]]
-    return xyz[good], scale[good], quat[good], rgb[good], alpha[good], chainage[good]
+    xyz, scale, quat = xyz[good], scale[good], quat[good]
+    alpha = support.opacity(xyz, scale, quat, alpha[good], dist[good], above[good])
+    return xyz, scale, quat, rgb[good], alpha, chainage[good]
 
 
 def covariance(scale, quat):
@@ -105,6 +107,7 @@ def cloud(folder, name, model, offset, motion, interval, bounds=None, *, signals
     points = point_data(splats.read_ply(model), offset, motion, interval, white=white)
     distance = points[-1]
     sel = np.ones(len(distance), bool) if bounds is None else (distance >= bounds[0]) & (distance < bounds[1])
+    sel &= points[4] > 1.5 / 255  # smaller contributions disappear in the 8-bit playback format
     sel &= signal_mask(points[0], signals)
     if panels:
         from . import signs

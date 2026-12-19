@@ -8,7 +8,7 @@ final class Replay: ObservableObject {
     @Published var output: URL?
     @Published var compare = true
     @Published var preview = false
-    @Published var quality = "detail"
+    @Published var quality = "auto"
     @Published var hovering = false
     @Published var details = false
     @Published var progress = 0.0
@@ -19,6 +19,8 @@ final class Replay: ObservableObject {
     @Published var stopping = false
     @Published var failed = false
     var onStop: (() -> Void)?
+    var onLog: ((String) -> Void)?
+    private var activity: NSObjectProtocol?
     var busy: Bool { process != nil }
     var comparison: URL? {
         guard compare, let movie = output?.deletingPathExtension() else { return nil }
@@ -105,7 +107,14 @@ final class Replay: ObservableObject {
         status = message
     }
 
-    func start(repo: URL) {
+    func build(cache: URL? = nil) {
+        guard let root = Bundle.main.object(forInfoDictionaryKey: "RealityRepo") as? String else {
+            return fail("Rebuild the launcher to locate the workspace.")
+        }
+        start(repo: URL(fileURLWithPath: root), cache: cache)
+    }
+
+    func start(repo: URL, cache: URL? = nil) {
         guard !busy, let input, let output else { return }
         reset()
         guard !collision else { return fail("A world, movie or report already exists. Choose a new name.") }
@@ -129,17 +138,30 @@ final class Replay: ObservableObject {
         job.executableURL = URL(fileURLWithPath: "/usr/bin/nice")
         var args = ["-n", "10", python.path, "-m", "tsplat", "reality", input.path,
                     "--out", output.path, "--weights", weights.path,
-                    "--cache", work.appendingPathComponent("reality").path,
+                    "--cache", (cache ?? work.appendingPathComponent("reality")).path,
                     "--size", "1920x1080", "--device", "mps", "--quality", quality]
+        if quality == "auto" || quality == "fast" {
+            args += ["--batch", "8"]
+            if let fast = Bundle.main.object(forInfoDictionaryKey: "RealityFastWeights") as? String {
+                args += ["--fast-weights", fast]
+            }
+        }
         if let comparison { args += ["--compare", comparison.path] }
         if preview { args += ["--start", "0", "--duration", "15"] }
         job.arguments = args
         var env = ProcessInfo.processInfo.environment
+        // Use the installed checkout and its environment even when launched
+        // from a terminal with an unrelated virtual environment activated.
+        env.removeValue(forKey: "PYTHONHOME")
+        env.removeValue(forKey: "PYTHONPATH")
+        env["PYTHONNOUSERSITE"] = "1"
         env["PATH"] = python.deletingLastPathComponent().path + ":/opt/homebrew/bin:/usr/local/bin:" +
                       (env["PATH"] ?? "/usr/bin:/bin")
         env["YOLO_CONFIG_DIR"] = work.appendingPathComponent("yolo-config").path
         env["YOLO_OFFLINE"] = "true"
         env["PYTHONUNBUFFERED"] = "1"
+        env["VECLIB_MAXIMUM_THREADS"] = "1"
+        env["OMP_NUM_THREADS"] = "2"
         env["MPLCONFIGDIR"] = work.appendingPathComponent("mpl").path
         env["PLAYWRIGHT_BROWSERS_PATH"] = browsers.path
         if FileManager.default.isExecutableFile(atPath: brush.path) {
@@ -154,6 +176,9 @@ final class Replay: ObservableObject {
         job.standardInput = FileHandle.nullDevice
         do { try job.run() } catch { return fail(error.localizedDescription) }
         process = job
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: .idleSystemSleepDisabled, reason: "Building a local 3D replay"
+        )
         status = "Reading recording…"
         DispatchQueue.global(qos: .utility).async {
             let handle = pipe.fileHandleForReading
@@ -175,6 +200,7 @@ final class Replay: ObservableObject {
     }
 
     func receive(_ chunk: String) {
+        onLog?(chunk)
         log = String((log + chunk).suffix(8000))
         guard !stopping else { return }
         for line in chunk.split(whereSeparator: \.isNewline) where line.hasPrefix("PROGRESS ") {
@@ -187,6 +213,10 @@ final class Replay: ObservableObject {
     }
 
     func finish(_ code: Int32) {
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
         process = nil
         if stopping || code == 130 {
             status = "Cancelled"
@@ -259,6 +289,8 @@ struct Panel: View {
                     Button("Change…") { model.choose(inputMode: false) }
                 }
                 Picker("Scenery", selection: $model.quality) {
+                    Text("Auto").tag("auto")
+                    Text("Fast").tag("fast")
                     Text("Standard").tag("standard")
                     Text("Refined").tag("refined")
                     Text("High detail").tag("detail")
@@ -270,11 +302,15 @@ struct Panel: View {
                     Spacer()
                     Toggle("First 15 seconds only", isOn: $model.preview).onChange(of: model.preview) { _ in model.reset() }
                 }
-                Text(model.quality == "detail"
+                Text(model.quality == "auto"
+                     ? "Reuses your best saved scenery. Builds new sections with Fast and exports every frame at 1080p."
+                     : model.quality == "fast"
+                     ? "Uses a shorter 3D fit across all sections, including those previously built at higher detail."
+                     : model.quality == "detail"
                      ? "Uses higher-resolution camera images for scenery. A full drive can take hours on this Mac."
                      : model.quality == "refined"
                      ? "Checks camera alignment and uses smaller images to shorten processing. Exports at 1080p."
-                     : "Fastest option for a first look. Uses the initial camera alignment and exports at 1080p.")
+                     : "Uses the original camera alignment and a longer 3D fit. Exports at 1080p.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.disabled(model.busy)
             Divider()
@@ -299,11 +335,8 @@ struct Panel: View {
                     Button("Replay") { NSWorkspace.shared.open(movie) }
                     Button("Open 3D World") { model.openWorld() }.keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Build 3D World") {
-                        if let root = Bundle.main.object(forInfoDictionaryKey: "RealityRepo") as? String {
-                            model.start(repo: URL(fileURLWithPath: root))
-                        } else { model.fail("Rebuild the launcher to locate the workspace.") }
-                    }.disabled(model.input == nil).keyboardShortcut(.defaultAction)
+                    Button("Build 3D World") { model.build() }
+                        .disabled(model.input == nil).keyboardShortcut(.defaultAction)
                 }
             }
         }
@@ -345,6 +378,61 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.cancel()
         return .terminateLater
     }
+}
+
+// The executable can also run one job without launching a window. Both
+// entry points run the exact same build, validation and cancellation code.
+@MainActor
+func runOnce(_ args: ArraySlice<String>) -> Int32 {
+    func error(_ message: String, _ code: Int32) -> Int32 {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+        return code
+    }
+    let usage = "Usage: HW4Reality --build RECORDING [--out MOVIE.mp4] [--cache DIRECTORY] [--preview] [--no-comparison]"
+    var args = args
+    guard let input = args.popFirst(), !input.hasPrefix("--") else { return error(usage, 64) }
+    let replay = Replay()
+    var cache: URL?
+    var movie: URL?
+    while let flag = args.popFirst() {
+        switch flag {
+        case "--preview": replay.preview = true
+        case "--no-comparison": replay.compare = false
+        case "--cache", "--out":
+            guard let value = args.popFirst(), !value.isEmpty, !value.hasPrefix("--") else { return error(usage, 64) }
+            let url = URL(fileURLWithPath: value).standardizedFileURL
+            if flag == "--cache" { cache = url }
+            else {
+                guard url.pathExtension.lowercased() == "mp4" else { return error(usage, 64) }
+                movie = url
+            }
+        default: return error(usage, 64)
+        }
+    }
+    replay.select(URL(fileURLWithPath: input).standardizedFileURL)
+    if let movie { replay.output = movie }
+    replay.onLog = { FileHandle.standardOutput.write(Data($0.utf8)) }
+    replay.build(cache: cache)
+    guard replay.busy else { return error(replay.status, 1) }
+    // Install handlers only after launch. The child must inherit normal
+    // signal dispositions so Python can clean up its temporary files.
+    let signals = [SIGINT, SIGTERM].map { number in
+        signal(number, SIG_IGN)
+        let channel = DispatchSource.makeSignalSource(signal: number, queue: .main)
+        channel.setEventHandler { replay.cancel() }
+        channel.resume()
+        return channel
+    }
+    defer { for channel in signals { channel.cancel() } }
+    while replay.busy {
+        _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+    }
+    if replay.complete { return 0 }
+    return error(replay.status, replay.failed ? 1 : 130)
+}
+
+if CommandLine.arguments.dropFirst().first == "--build" {
+    exit(runOnce(CommandLine.arguments.dropFirst(2)))
 }
 
 let app = NSApplication.shared

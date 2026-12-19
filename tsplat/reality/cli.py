@@ -6,9 +6,12 @@ import math
 import os
 import shutil
 import tempfile
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 
@@ -33,17 +36,18 @@ def arguments(p):
         help="trusted local Ultralytics segmentation weights",
     )
     p.add_argument("--device", default=None, help="inference device, e.g. mps, cpu or 0")
+    p.add_argument("--fast-weights", type=Path, help="Optional trusted segmentation weights for Auto or Fast")
     p.add_argument(
         "--analysis-hz", type=float, default=12.0, help="mask sampling rate. Render always uses all source frames"
     )
     p.add_argument("--analysis-size", type=int, default=1024, help="segmentation width in pixels")
     p.add_argument("--batch", type=int, default=4, help="images in one inference batch")
-    p.add_argument("--steps", type=int, help="3D training steps per region (15400 for detail, 8800 otherwise)")
+    p.add_argument("--steps", type=int, help="Override the 3D training budget per region")
     p.add_argument(
         "--quality",
-        choices=("standard", "refined", "detail"),
-        default="detail",
-        help="detail uses denser images. Refined uses smaller images. Standard skips camera refinement.",
+        choices=("auto", "fast", "standard", "refined", "detail"),
+        default="auto",
+        help="Auto reuses existing detailed geometry and builds missing sections with the faster fit.",
     )
 
 
@@ -129,7 +133,9 @@ def validate(args):
     from .geometry import Chase
 
     if args.steps is None:
-        args.steps = 15400 if args.quality == "detail" else 8800
+        args.steps = {"auto": 2380, "fast": 2380, "detail": 15400}.get(args.quality, 8800)
+    elif args.quality == "auto":
+        args.quality = "fast"
     if args.steps < 1:
         raise ValueError("choose a positive training step count")
     if args.batch < 1 or args.analysis_size < 128:
@@ -148,15 +154,70 @@ def validate(args):
     return Chase(*size)
 
 
+def measure_cameras(rec, span, cache, weights, options):
+    """Keep calibration independent of the trim and overlap it with camera analysis."""
+    from . import detect, motion, poses
+
+    cancel = Event()
+    full = rec.span()
+    with ThreadPoolExecutor(max_workers=1) as cpu:
+        try:
+            initial = cpu.submit(motion.estimate, rec, cache, full, cancel=cancel)
+            # A trim after a full import must see the same observations. A
+            # subset changes landmark rejection, pose fits and every cache
+            # derived from them, even if the source recordings did not change.
+            if span == full or detect.has_reference(
+                rec, weights, cache, options["hz"], options["size"], fp16=options["fp16"]
+            ):
+                support = full
+            else:
+                support = context(rec, span, initial.result())
+            aligned = None
+
+            def front_ready(front):
+                nonlocal aligned
+
+                # The initial motion job precedes this one on the same thread.
+                def align():
+                    return poses.refine(rec, initial.result(), front, cache, cancel=cancel)
+
+                aligned = cpu.submit(align)
+
+            def status(fraction, camera):
+                for task in (initial, aligned):
+                    if task is not None and task.done():
+                        task.result()
+                progress(0.04 + 0.15 * fraction, "Measuring vehicles in " + camera.replace("_", " "))
+
+            observations = detect.observe(
+                rec, support, weights, cache, **options, front_ready=front_ready, progress=status
+            )
+            progress(0.19, "Aligning static landmarks")
+            return aligned.result(), support, observations
+        finally:
+            cancel.set()
+
+
 def run(args):
+    started = time.monotonic()
+    previous = started
+    elapsed = {}
+
+    def measured(name):
+        nonlocal previous
+        now = time.monotonic()
+        elapsed[name] = round(now - previous, 3)
+        print(f"TIMING {name} {elapsed[name]:.3f}s", flush=True)
+        previous = now
+
     chase = validate(args)
     size = (chase.width, chase.height)
     import cv2
 
-    from . import capture, detect, export, motion, poses, reconstruct, track_cache
+    from . import capture, detect, export, reconstruct, track_cache
     from .recording import Reader, open_recording
 
-    cv2.setNumThreads(3)
+    cv2.setNumThreads(0)
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise ValueError("install ffmpeg and ffprobe first")
     if not shutil.which(reconstruct.brush.path()):
@@ -172,25 +233,26 @@ def run(args):
     rec = open_recording(args.input, cache)
     span = rec.span(args.start, args.duration)
     progress(0.025, "Estimating the path from the recording")
-    # Keep one mount calibration for previews and the full drive. Cropping
-    # the output on a banked turn must not change the inferred camera roll.
-    path = motion.estimate(rec, cache, rec.span())
-    support = context(rec, span, path)
-    options = dict(hz=args.analysis_hz, size=args.analysis_size, batch=args.batch, device=args.device)
-    observations = detect.observe(
-        rec,
-        support,
-        weights,
-        cache,
-        **options,
-        progress=lambda f, c: progress(0.04 + 0.15 * f, "Measuring vehicles in " + c.replace("_", " ")),
-    )
-    progress(0.19, "Aligning static landmarks")
-    path = poses.refine(rec, path, observations, cache)
+    fast = args.quality in {"auto", "fast"}
+    if args.quality == "auto" and detect.has_reference(rec, weights, cache, args.analysis_hz, args.analysis_size):
+        fast = False
+        print("Reusing the full precision vehicle analysis", flush=True)
+    if fast and args.fast_weights:
+        weights = args.fast_weights.expanduser().resolve()
+        if not weights.is_file():
+            raise ValueError(f"missing fast segmentation weights {weights.name}")
+    fp16 = fast and args.device in ("mps", "mps:0") and weights.suffix == ".pt"
+    options = dict(hz=args.analysis_hz, size=args.analysis_size, batch=args.batch, device=args.device, fp16=fp16)
+    measured("import")
+    path, support, observations = measure_cameras(rec, span, cache, weights, options)
+    measured("camera_analysis")
     progress(0.20, "Matching vehicles across cameras")
     tracks = track_cache.solve(rec, path, observations, support, cache)
     tracks = [t for t in tracks if t.stop > span.start and t.first < span.stop]
+    measured("tracking")
     report = summary(rec, path, tracks, span, chase)
+    report["analysis"] = dict(weights_sha256=export.file_hash(weights), **options)
+    report["seconds"] = elapsed
     report["ego_model"] = (
         {"name": "ModelY", "sha256": export.file_hash(model / "ModelY.glb")} if model else {"name": "builtin"}
     )
@@ -224,6 +286,7 @@ def run(args):
             lambda f, c: progress(0.21 + 0.61 * f, c),
             quality=args.quality,
         )
+        measured("reconstruction")
         progress(0.83, "Opening the saved 3D scene")
         opts = dict(options, steps=args.steps, world=export.scene_hash(folder))
         identity = export.export_key(rec, span, chase, weights, bool(args.compare), opts)
@@ -241,9 +304,11 @@ def run(args):
             if render is None:
                 render = stack.enter_context(capture.viewer(folder, size))
             export.write_part(root / part, shapes, rec, segment, render, span.start, source, comparison, clock)
+        measured("render")
         progress(0.995, "Verifying the movies")
         report["world"]["scene_sha256"] = opts["world"]
         export.assemble(targets, parts, root, shapes, span, rec.fps, report, folder)
+    print(f"TIMING total {time.monotonic() - started:.3f}s", flush=True)
     progress(1.0, "Ready")
     for p in targets.values():
         print(p, flush=True)

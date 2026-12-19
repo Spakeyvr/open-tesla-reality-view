@@ -58,6 +58,24 @@ def _iou(a, b):
     return inter / max(1.0, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
 
 
+def _broad_pillar(o):
+    """Keep good side views of a large passing vehicle even if its roof is clipped.
+
+    Dropping the entire middle of a pass breaks the overlap between the
+    repeater and pillar tracks. Still reject full-screen masks and slivers.
+    """
+    x, y, r, b = o.box
+    w, h = o.shape
+    return (
+        o.camera in ("left_pillar", "right_pillar")
+        and o.label in (5, 7)
+        and o.score >= 0.65
+        and r - x >= 0.25 * w
+        and min(x, w - r) < 0.02 * w
+        and b - y < 0.995 * h
+    )
+
+
 def _unique(objects, distant=False, *, angular=False):
     min_height, min_width = (0.025, 0.012) if distant else (0.041, 0.016)
     if angular:
@@ -72,7 +90,7 @@ def _unique(objects, distant=False, *, angular=False):
                 or b - y < min_height * o.shape[1]
                 or r - x < min_width * o.shape[0]
                 or (r - x < 0.077 * o.shape[0] and b - y > 0.59 * o.shape[1])
-                or b - y > 0.94 * o.shape[1]
+                or (b - y > 0.94 * o.shape[1] and not _broad_pillar(o))
             ):
                 continue
             if any(_iou(o.box, t) > 0.75 for t in boxes):

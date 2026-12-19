@@ -134,7 +134,7 @@ def _geometry(mesh):
     return vertices.astype("<f4"), mesh.faces[:, ::-1].astype("<u2")
 
 
-def write(folder: Path, rec, motion, tracks, span: range, cache: Path, *, relief=None) -> dict:
+def write(folder: Path, rec, motion, tracks, span: range, cache: Path, *, relief=None, cancel=None) -> dict:
     """Export only tracks intersecting the requested presentation interval."""
     if span.step != 1 or span.start < 0 or span.stop > len(rec.time):
         raise ValueError("vehicle export requires a contiguous frame interval in the recording")
@@ -143,7 +143,8 @@ def write(folder: Path, rec, motion, tracks, span: range, cache: Path, *, relief
         return {"tracks": []}
     root = folder / "vehicles"
     root.mkdir(exist_ok=True, parents=True)
-    paths = texture.prepare(rec, active, lenses(motion.align), cache)
+    options = dict(cancel=cancel) if cancel is not None else {}
+    paths = texture.prepare(rec, active, lenses(motion.align), cache, **options)
     entries = []
     roads = {}
     if getattr(motion, "distance", None) is not None and hasattr(rec, "groups"):
@@ -153,6 +154,8 @@ def write(folder: Path, rec, motion, tracks, span: range, cache: Path, *, relief
     binary = root / "tracks.bin"
     with binary.open("wb") as target:
         for track in active:
+            if cancel is not None and cancel.is_set():
+                raise KeyboardInterrupt
             source, res = paths[track.uid]
             mesh = build(track.kind, track.size, res)
             atlas = root / f"{track.uid}.png"

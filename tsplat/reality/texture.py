@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
+from queue import Empty, Full, Queue
+from threading import Event
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -32,7 +36,7 @@ class Exposure:
     roof_only: bool = False
     wall_only: bool = False
 
-    def load(self, frame):
+    def load(self, frame, *, ambient=True):
         import cv2
 
         origin, _ = self.obs.xy()
@@ -41,7 +45,8 @@ class Exposure:
         x, y = np.round(origin * self.scale).astype(int)
         x1, y1 = np.round((origin + [w, h]) * self.scale).astype(int)
         self.image = frame[y:y1, x:x1].copy()
-        self.ambient = cv2.resize(frame[: frame.shape[0] // 3], (24, 12), interpolation=cv2.INTER_AREA)
+        if ambient:
+            self.ambient = cv2.resize(frame[: frame.shape[0] // 3], (24, 12), interpolation=cv2.INTER_AREA)
 
 
 def _wall_exposures(candidates, size):
@@ -155,13 +160,15 @@ def texture_path(cache, track, views, resolution):
     return Path(cache) / "traffic" / (key.hexdigest() + ".png")
 
 
-def prepare(rec, tracks, rig, cache):
+def prepare(rec, tracks, rig, cache, *, cancel=None):
     """Read each camera in time order once. Hold only tight selected crops until baking."""
 
     todo = []
     paths = {}
     pending = {}
     for t in tracks:
+        if cancel is not None and cancel.is_set():
+            raise KeyboardInterrupt
         views = []
         for exp in select(t, rig):
             stream, i = rec.locate(exp.obs.index, exp.obs.camera)
@@ -183,10 +190,56 @@ def prepare(rec, tracks, rig, cache):
             continue
         pending[t.uid] = [len(views), [v for v, _, _ in views]]
         for view, stream, i in views:
-            todo.append((stream, i, view, t))
-    with Reader() as reader:
-        for stream, i, view, t in sorted(todo, key=lambda e: (e[0].path, e[1])):
-            view.load(reader.frame(stream, i))
+            # Only the dominant exposure supplies the incident light estimate.
+            todo.append((stream, i, view, t, view is views[0][0]))
+    if todo:
+        _prepare_atlases(todo, pending, paths, cancel=cancel)
+    return paths
+
+
+def _prepare_atlases(todo, pending, paths, *, cancel=None):
+    """Overlap two independent camera decoders with one full-resolution bake.
+
+    Never share a decoder between threads. Each worker fills only its own
+    exposure crops. The caller collects them in the original selection order
+    and owns the pending counts, native rasterizer and atomic cache writes.
+    """
+    ready = Queue(maxsize=12)
+    stopped = Event()
+
+    def publish(item):
+        while not stopped.is_set():
+            try:
+                ready.put(item, timeout=0.1)
+                return
+            except Full:
+                continue
+
+    def decode(rows):
+        try:
+            with Reader() as reader:
+                for stream, i, view, track, ambient in rows:
+                    if stopped.is_set():
+                        return
+                    view.load(reader.frame(stream, i), ambient=ambient)
+                    publish(track)
+        except BaseException as error:
+            publish(error)
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        todo.sort(key=lambda e: (e[0].path, e[1]))
+        for _, group in groupby(todo, key=lambda e: e[0].path):
+            pool.submit(decode, list(group))
+        while pending:
+            if cancel is not None and cancel.is_set():
+                raise KeyboardInterrupt
+            try:
+                t = ready.get(timeout=0.1)
+            except Empty:
+                continue
+            if isinstance(t, BaseException):
+                raise t
             pending[t.uid][0] -= 1
             if not pending[t.uid][0]:
                 views = pending.pop(t.uid)[1]
@@ -194,20 +247,27 @@ def prepare(rec, tracks, rig, cache):
                 bake(t, views, res, path)
                 for v in views:
                     v.image = None
-    return paths
+    finally:
+        # A failed bake or Ctrl+C must also release producers waiting on a
+        # full queue. Do not start another camera while unwinding.
+        stopped.set()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _bounds(mask):
-    return np.flatnonzero(mask.any(axis=0))[[0, -1]]
+    return np.column_stack([np.flatnonzero(mask.any(axis=axis))[[0, -1]] for axis in (0, 1)])
 
 
-def _column_extents(mask):
-    occupied = mask.any(axis=0)
-    x = np.arange(len(occupied))
-    top = mask.argmax(axis=0)
-    bottom = len(mask) - 1 - mask[::-1].argmax(axis=0)
+def _column_extents(mask, low, high):
+    # Avoid transposing the entire sensor twice to find the two contour
+    # points per column. Interpolate and smooth in full image coordinates.
+    roi = mask[low[1] : high[1] + 1, low[0] : high[0] + 1]
+    occupied = np.flatnonzero(roi.any(axis=0))
+    x = np.arange(mask.shape[1])
+    top = low[1] + roi.argmax(axis=0)
+    bottom = high[1] - roi[::-1].argmax(axis=0)
     return [
-        gaussian_filter1d(np.interp(x, x[occupied], y[occupied]), max(0.7, occupied.sum() * 0.019))
+        gaussian_filter1d(np.interp(x, low[0] + occupied, y[occupied]), max(0.7, len(occupied) * 0.019))
         for y in (top, bottom)
     ]
 
@@ -225,10 +285,8 @@ def correspondence(view, depth):
     if not mask.any() or not predicted.any():
         return None
     size = np.array(obs.shape)
-    low = np.array([_bounds(predicted)[0], _bounds(predicted.T)[0]])
-    high = np.array([_bounds(predicted)[1], _bounds(predicted.T)[1]])
-    target0 = np.array([_bounds(mask)[0], _bounds(mask.T)[0]])
-    target1 = np.array([_bounds(mask)[1], _bounds(mask.T)[1]])
+    low, high = _bounds(predicted)
+    target0, target1 = _bounds(mask)
     ratio = np.clip((target1 - target0) / np.maximum(1, high - low), 0.70, 1.42)
     if getattr(view, "roof_only", False):
         # Only the top and the two ends of the cab were measured. Map the
@@ -242,8 +300,8 @@ def correspondence(view, depth):
     translation = ((target0 - low * ratio) * a + (target1 - high * ratio) * b) / np.maximum(1, a + b)
     translation = np.where(a + b, translation, -origin)
     u = translation[0] + np.arange(size[0]) * ratio[0]
-    upper, lower = _column_extents(predicted)
-    top, bottom = _column_extents(mask)
+    upper, lower = _column_extents(predicted, low, high)
+    top, bottom = _column_extents(mask, target0, target1)
     height = np.maximum(3, lower - upper)
     du = np.interp(u, np.arange(len(top)), top) - (upper * ratio[1] + translation[1])
     dl = np.interp(u, np.arange(len(top)), bottom) - (lower * ratio[1] + translation[1])

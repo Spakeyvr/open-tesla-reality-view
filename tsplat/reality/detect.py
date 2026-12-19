@@ -6,6 +6,7 @@ import hashlib
 import json
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,16 +83,43 @@ def analyze(stream, indices, cache, predict, size, batch, progress):
     cache.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache.parent) as tmp, Reader() as reader:
         draft = Path(tmp) / "masks.zip"
-        with zipfile.ZipFile(draft, "w") as archive:
+
+        def decode(local):
+            return [cv2.resize(reader.frame(stream, i), (w, h), interpolation=cv2.INTER_AREA) for i in local]
+
+        # A single sequential reader owns the decoder and stays just one
+        # batch ahead. Join it before closing the camera, including on Ctrl+C.
+        with zipfile.ZipFile(draft, "w") as archive, ThreadPoolExecutor(max_workers=1) as pool:
+            ready = pool.submit(decode, indices[:batch])
             for n in range(0, len(indices), batch):
                 local = indices[n : n + batch]
-                frames = [cv2.resize(reader.frame(stream, i), (w, h), interpolation=cv2.INTER_AREA) for i in local]
+                frames = ready.result()
+                if n + batch < len(indices):
+                    ready = pool.submit(decode, indices[n + batch : n + 2 * batch])
                 store_results(archive, frames, local, predict(frames))
                 if n % (batch * 50) == 0:
                     print(f"  {n + len(local)}/{len(indices)}", flush=True)
                 if n % (batch * 10) == 0:
                     progress((n + len(local)) / len(indices))
         draft.replace(cache)
+
+
+def instance_file(cache, stream, step, size, version, fp16=False):
+    profile = "mps-fp16-v1" if fp16 else "v1"
+    key = hashlib.sha256(f"{profile}/{stream.digest}/{step}/{size}/{version}".encode()).hexdigest()
+    return cache / "instances" / f"{key}.zip"
+
+
+def has_reference(rec, weights, cache, hz, size, *, fp16=False):
+    """Is every camera group's analysis available for these exact settings?"""
+    with weights.open("rb") as f:
+        version = hashlib.file_digest(f, "sha256").hexdigest()
+    for clip in rec.clips:
+        for stream in clip.streams.values():
+            step = max(1, round(float(stream.fps) / hz))
+            if not instance_file(cache, stream, step, size, version, fp16).is_file():
+                return False
+    return True
 
 
 def observe(
@@ -104,6 +132,8 @@ def observe(
     size=1024,
     batch=4,
     device=None,
+    fp16=False,
+    front_ready=None,
     progress=lambda fraction, camera: None,
 ) -> list[Observation]:
     """Cache per source stream, never per drive name. Reuse an analysis for any subwindow."""
@@ -121,8 +151,24 @@ def observe(
             from ultralytics import YOLO
 
             model = YOLO(str(weights))
+        options = {}
+        if fp16:
+            from ultralytics.cfg import DEFAULT_CFG_DICT
+
+            # Ultralytics renamed the half-precision inference parameter.
+            if "quantize" in DEFAULT_CFG_DICT:
+                options["quantize"] = 16
+            else:
+                options["half"] = True
         return model.predict(
-            images, device=device, imgsz=size, classes=list(ROAD_USERS), verbose=False, conf=0.18, retina_masks=True
+            images,
+            device=device,
+            imgsz=size,
+            classes=list(ROAD_USERS),
+            verbose=False,
+            conf=0.18,
+            retina_masks=True,
+            **options,
         )
 
     observations = []
@@ -133,8 +179,11 @@ def observe(
     ]
     streams = sum(len(clip.streams) for clip in clips)
     count = 0
-    for clip in clips:
-        for camera in CAMS:
+    # Keep one model resident. Completing the fronts first lets the CPU align
+    # the rig while the GPU measures the side and rear views. Sorting by index
+    # below restores exactly the original per-exposure camera order.
+    for camera in CAMS:
+        for clip in clips:
             if camera not in clip.streams:
                 continue
             stream = clip.streams[camera]
@@ -142,8 +191,7 @@ def observe(
             indices = list(range(0, len(stream.pts), step))
             if indices[-1] != len(stream.pts) - 1:
                 indices.append(len(stream.pts) - 1)
-            key = hashlib.sha256(f"v1/{stream.digest}/{step}/{size}/{version}".encode()).hexdigest()
-            path = cache / "instances" / f"{key}.zip"
+            path = instance_file(cache, stream, step, size, version, fp16)
             if not path.exists():
                 print(f"{clip.stamp} {camera} • measuring silhouettes", flush=True)
 
@@ -176,4 +224,6 @@ def observe(
                         )
             count += 1
             progress(count / streams, camera)
+        if camera == "front" and front_ready is not None:
+            front_ready(tuple(observations))
     return sorted(observations, key=lambda x: x.index)

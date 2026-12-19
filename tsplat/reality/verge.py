@@ -17,8 +17,10 @@ import hashlib
 import json
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 from scipy.ndimage import uniform_filter1d
@@ -89,7 +91,10 @@ def _sample(field, rows, cols, s, x):
 def _views(rec, road, name, s):
     d = road.distance
     lo = max(0, int(np.floor((s[0] - 30 - d[0]) / _PITCH)))
-    hi = min(int(np.ceil((d[-1] - d[0]) / _PITCH)), int(np.ceil((s[-1] + 30 - d[0]) / _PITCH)))
+    hi = min(
+        int(np.ceil((d[-1] - d[0]) / _PITCH)),
+        int(np.ceil((s[-1] + 30 - d[0]) / _PITCH)),
+    )
     ids = np.unique(np.searchsorted(d, d[0] + np.arange(lo, hi + 1) * _PITCH).clip(0, len(d) - 1))
     result = []
     for k in ids:
@@ -144,11 +149,24 @@ def _projections(grid, motion, j, lens, size):
     t = ((high - low) * 0.5).astype("f")
     q = ((high + low) * 0.5 - uv).astype("f")
     uv[((local - lens.centre) @ lens.axes)[..., 2] < 0.6] = -1e4
+    uv = uv.astype("f")
+    if (native := terrain._native()) is not None:
+        coords = np.empty((len(_HEIGHTS), *uv.shape), "f")
+        native.project(
+            coords.ctypes.data,
+            uv.ctypes.data,
+            terrain._ptr(t, np.float32, uv.shape),
+            terrain._ptr(q, np.float32, uv.shape),
+            _HEIGHTS.ctypes.data,
+            len(_HEIGHTS),
+            uv.size,
+        )
+        return coords
     h = _HEIGHTS[:, None, None, None]
-    return uv.astype("f") + h * (t + h * q)
+    return uv + h * (t + h * q)
 
 
-def _sweep(road, masks, name, lens, views, grid, s):
+def _sweep(road, masks, name, lens, views, grid, s, cancel=None):
     """Average pairwise agreement of high-pass contrasts at each candidate height."""
     import cv2
 
@@ -158,6 +176,7 @@ def _sweep(road, masks, name, lens, views, grid, s):
     power = np.zeros(shape, "f")
     with Reader() as reader:
         for j, stream, index in views:
+            terrain._check(cancel)
             mid = road.motion.distance[j]
             a, b = np.searchsorted(s, [mid - 12, mid + 25])
             if b - a < 10:
@@ -168,8 +187,25 @@ def _sweep(road, masks, name, lens, views, grid, s):
             valid = _visible(masks, name, j, stream.size)
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             gray = cv2.GaussianBlur(gray, (11, 5), 2.6, sigmaY=1.1)
-            raw = cv2.remap(gray, flat, None, cv2.INTER_LINEAR).astype("f")
-            mask = cv2.remap(valid, flat, None, cv2.INTER_NEAREST).astype("f")
+            raw = cv2.remap(gray, flat, None, cv2.INTER_LINEAR)
+            mask = cv2.remap(valid, flat, None, cv2.INTER_NEAREST)
+            if (native := terrain._native()) is not None:
+                panel = mask.reshape(uv.shape[:-1])
+                panel[:, :3] = panel[:, -3:] = 0
+                native.vote(
+                    terrain._ptr(raw, np.uint8, flat.shape[:-1]),
+                    terrain._ptr(mask, np.uint8, flat.shape[:-1]),
+                    b - a,
+                    grid.shape[1],
+                    len(_HEIGHTS),
+                    count.strides[0] // 4,
+                    count[:, a:b].ctypes.data,
+                    total[:, a:b].ctypes.data,
+                    power[:, a:b].ctypes.data,
+                )
+                continue
+            raw = raw.astype("f")
+            mask = mask.astype("f")
             # Separate stacked height planes before the longitudinal high pass.
             panel = mask.reshape(uv.shape[:-1])
             panel[:, :3] = panel[:, -3:] = 0
@@ -252,7 +288,7 @@ def _solve(scores, s, x):
     return _Surface(s, x, height, support)
 
 
-def _estimate(rec, road, masks, side, a, b, rig):
+def _estimate(rec, road, masks, side, a, b, rig, cancel=None):
     # Fixed lattice and finite filter supports give adjacent sections the same
     # exposures, including the halo needed by the two regularisation passes.
     s = np.arange(np.floor(a) - 38, np.ceil(b) + 38, 1 / _SCALE)
@@ -262,7 +298,7 @@ def _estimate(rec, road, masks, side, a, b, rig):
     if len(views) < 4:
         return None
     grid = road.points(s, x * side)
-    scores = _sweep(road, masks, name, rig[name], views, grid, s)
+    scores = _sweep(road, masks, name, rig[name], views, grid, s, cancel=cancel)
     surface = _solve(scores, s[::2], x[::2])
     # At sharp bends the outer columns on the inside of the turn are compressed.
     # The 50 cm nominal slope constraint then ceases to be physically meaningful.
@@ -271,7 +307,7 @@ def _estimate(rec, road, masks, side, a, b, rig):
     surface.support *= terrain._smooth((width - 16) / 8)
     if surface.support.max() <= 0.01:
         return None
-    return surface, _texture(road, masks, name, rig[name], views, side, surface, a, b)
+    return surface, _texture(road, masks, name, rig[name], views, side, surface, a, b, cancel)
 
 
 def _clean(color, count, spread):
@@ -320,7 +356,7 @@ def _clean(color, count, spread):
     return np.dstack((fused, coverage))
 
 
-def _texture(road, masks, name, lens, views, side, surface, a, b):
+def _texture(road, masks, name, lens, views, side, surface, a, b, cancel=None):
     """Reproject actual observations onto the recovered profile. No sprite overlays."""
     import cv2
 
@@ -337,6 +373,7 @@ def _texture(road, masks, name, lens, views, side, surface, a, b):
     colors = np.full((*shape, slots, 3), 255, "uint8")
     with Reader() as reader:
         for i, (j, stream, index) in enumerate(views):
+            terrain._check(cancel)
             mid = road.motion.distance[j]
             y0, y1 = np.searchsorted(s, [mid - 10, mid + 20])
             if y1 <= y0:
@@ -355,14 +392,26 @@ def _texture(road, masks, name, lens, views, side, surface, a, b):
             section = slice(y0 * _DETAIL, y1 * _DETAIL)
             colors[section, :, i % slots] = texels
             count[section] += seen
-    colors.sort(axis=2)
+    if (native := terrain._native()) is not None and slots <= 64 and count.max() <= slots:
+        color = np.empty((*shape, 3), "f")
+        spread = np.empty(shape, "f")
+        native.median(
+            colors.ctypes.data,
+            count.ctypes.data,
+            slots,
+            count.size,
+            color.ctypes.data,
+            spread.ctypes.data,
+        )
+    else:
+        colors.sort(axis=2)
 
-    def ranked(index, values):
-        return np.take_along_axis(values, index[..., None, None], axis=2)[:, :, 0].astype("f")
+        def ranked(index, values):
+            return np.take_along_axis(values, index[..., None, None], axis=2)[:, :, 0].astype("f")
 
-    last = np.maximum(count.astype(int) - 1, 0)
-    color = (ranked(last // 2, colors) + ranked(count // 2, colors)) * 0.5
-    spread = (ranked(last * 3 // 4, colors) - ranked(last // 4, colors)).mean(axis=2)
+        last = np.maximum(count.astype(int) - 1, 0)
+        color = (ranked(last // 2, colors) + ranked(count // 2, colors)) * 0.5
+        spread = (ranked(last * 3 // 4, colors) - ranked(last // 4, colors)).mean(axis=2)
     del colors
     ppm = _SCALE * _DETAIL
     return (
@@ -391,7 +440,11 @@ def _tones(image, tile, side, texture):
     reference = image[rows[:, None], cols]
     recovered = _sample(field, s, x, samples, offsets)
     good = recovered[..., 3] > 0.9
-    return samples, (reference[good] + 20.0) / (recovered[..., :3][good] + 20), samples[np.nonzero(good)[0]]
+    return (
+        samples,
+        (reference[good] + 20.0) / (recovered[..., :3][good] + 20),
+        samples[np.nonzero(good)[0]],
+    )
 
 
 def _exposure(samples):
@@ -422,9 +475,10 @@ def _blend(image, tile, side, surface, texture, exposure):
     gain = np.column_stack([np.interp(rows, times, channel) for channel in curve.T]).astype("f")
     alpha = patch[..., 3] * terrain._smooth((offsets - 6) / 1.4)
     alpha *= np.interp(rows, surface.s, surface.support)[:, None]
-    old = image[:, columns].astype("f")
+    region = slice(columns[0], columns[-1] + 1)
+    old = image[:, region].astype("f")
     corrected = patch[..., :3] * gain[:, None]
-    image[:, columns] = np.clip(old + (corrected - old) * alpha[..., None] + 0.5, 0, 255)
+    image[:, region] = np.clip(old + (corrected - old) * alpha[..., None] + 0.5, 0, 255)
 
 
 def _chainage(tile):
@@ -564,20 +618,41 @@ def _cached(directory, stage, folder, road, edges, tiles):
                 return None
             sections.append(_section(road, rows, heights, xyz))
         return sections
-    except (OSError, KeyError, TypeError, IndexError, ValueError, cv2.error, Image.DecompressionBombError):
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        IndexError,
+        ValueError,
+        cv2.error,
+        Image.DecompressionBombError,
+    ):
         return None
 
 
-def enhance(folder, rec, motion, observations, interval, tiles, cache, *, relief=None, terrain_key=None):
+def enhance(
+    folder,
+    rec,
+    motion,
+    observations,
+    interval,
+    tiles,
+    cache,
+    *,
+    relief=None,
+    terrain_key=None,
+    workers=1,
+    cancel=None,
+):
     """Refine a copied road_tiles iterable for one continuous region. Return its rows.
 
     Only the disposable mesh and texture pairs in folder are replaced. All work
     is staged before publication. Pass reconstruct.terrain_key(rec, motion,
     observations) to reuse verified enhancements with identical source files,
-    timing, geometry and masks. Ctrl+C releases decoders and temporary files.
+    timing, geometry and masks. Pass workers=2 to process each side in parallel.
+    Ctrl+C or a set cancel event releases decoders and temporary files.
     """
-    import cv2
-
+    terrain._check(cancel)
     folder = Path(folder)
     rows = list(tiles)
     if not rows:
@@ -598,30 +673,40 @@ def enhance(folder, rec, motion, observations, interval, tiles, cache, *, relief
     if b <= a or road.distance[-1] - road.distance[0] < 5:
         return rows
     directory = _cache_path(cache, terrain_key, folder, rows, interval)
-    threads = cv2.getNumThreads()
-    try:
-        # GCD, used by macOS OpenCV, disables parallel execution at zero.
-        cv2.setNumThreads(0)
-        edges = np.linspace(a, b, len(rows) + 1)
-        with tempfile.TemporaryDirectory(dir=folder) as temp:
-            stage = Path(temp)
-            sections = _cached(directory, stage, folder, road, edges, rows)
-            if sections is None:
-                masks = terrain._Masks(rec, observations, first, end)
-                rig = lenses(motion.align)
-                sides = {}
-                for side in (-1, 1):
-                    measured = _estimate(rec, road, masks, side, a, b, rig)
-                    if measured is not None:
-                        sides[side] = measured
-                if not sides:
-                    return rows
-                sections = _write(folder, stage, road, edges, rows, sides)
-                _save(directory, stage, rows)
-            for path in stage.iterdir():
-                path.replace(folder / path.name)
-        if relief is not None:
-            relief._sections.extend(sections)
-        return rows
-    finally:
-        cv2.setNumThreads(0 if threads == 1 else threads)
+    edges = np.linspace(a, b, len(rows) + 1)
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        stage = Path(temp)
+        sections = _cached(directory, stage, folder, road, edges, rows)
+        if sections is None:
+            masks = terrain._Masks(rec, observations, first, end)
+            rig = lenses(motion.align)
+            stop = cancel if cancel is not None else Event()
+
+            def run(side):
+                return _estimate(rec, road, masks, side, a, b, rig, stop)
+
+            if workers > 1:
+                terrain._native()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(run, -1)
+                    try:
+                        right = run(1)
+                        sides = {-1: pending.result(), 1: right}
+                    except BaseException:
+                        stop.set()
+                        raise
+            else:
+                sides = {side: run(side) for side in (-1, 1)}
+            sides = {k: v for k, v in sides.items() if v is not None}
+            if not sides:
+                return rows
+            terrain._check(cancel)
+            sections = _write(folder, stage, road, edges, rows, sides)
+            terrain._check(cancel)
+            _save(directory, stage, rows)
+        terrain._check(cancel)
+        for path in stage.iterdir():
+            path.replace(folder / path.name)
+    if relief is not None:
+        relief._sections.extend(sections)
+    return rows

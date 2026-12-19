@@ -7,8 +7,10 @@ import json
 import math
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 
@@ -21,6 +23,7 @@ from . import (
     geometry,
     landmarks,
     lights,
+    quick,
     seeding,
     signs,
     survey,
@@ -84,6 +87,41 @@ class Depth:
 
 
 def training_options(steps, quality):
+    if quality == "fast":
+        return [
+            "--max-resolution",
+            "1664",
+            "--max-splats",
+            "875000",
+            "--sh-degree",
+            "0",
+            "--mean-noise-weight",
+            "2",
+            "--refine-every",
+            str(max(35, steps // 34)),
+            "--growth-select-fraction",
+            "0.20",
+            "--growth-stop-iter",
+            str(max(1, round(steps * 0.70))),
+            "--lr-mean",
+            "0.0000067",
+            "--lr-mean-end",
+            "0.00000052",
+            "--lr-coeffs-dc",
+            "0.0066",
+            "--lr-scale",
+            "0.021",
+            "--lr-scale-end",
+            "0.006",
+            "--lr-rotation",
+            "0.004",
+            "--lr-opac",
+            "0.037",
+            "--ssim-weight",
+            "0.39",
+            "--scale-loss-weight",
+            "0.00000038",
+        ]
     if quality == "detail":
         return [
             "--max-resolution",
@@ -182,18 +220,20 @@ def train(exe, folder, steps, quality="standard", *, survey_dir=None):
 
 
 def builder_key(rec, motion, observations, exe, steps, hz, quality="standard"):
-    if quality not in ("standard", "refined", "detail"):
+    if quality not in ("standard", "refined", "detail", "fast"):
         raise ValueError(f"unknown reconstruction quality {quality!r}")
     key = hashlib.sha256()
     for module in (survey, landmarks, densify):
         key.update(Path(module.__file__).read_bytes())
-    if quality in ("refined", "detail"):
+    if quality in ("refined", "detail", "fast"):
         key.update(b"adjusted-survey-v2")
         key.update(repr(training_options(steps, quality)).encode())
         for module in (bundle, contrast, geometry, seeding):
             key.update(Path(module.__file__).read_bytes())
-    if quality == "detail":
+    if quality in ("detail", "fast"):
         key.update(Path(detail.__file__).read_bytes())
+    if quality == "fast":
+        key.update(Path(quick.__file__).read_bytes())
     # Changing the playback UI or encoder never invalidates expensive training.
     key.update(repr(("multi-view-v1", file_hash(Path(exe)), steps, hz, densify.MODEL_ID, survey.MOUNT)).encode())
     return _inputs(key, rec, motion, observations)
@@ -204,6 +244,9 @@ def terrain_key(rec, motion, observations):
     key = hashlib.sha256(b"road-xyz-uv-u32-v1")
     for module in (terrain, geometry):
         key.update(Path(module.__file__).read_bytes())
+    native = Path(terrain.__file__).with_name("road_kernels.cpp")
+    if native.is_file():
+        key.update(native.read_bytes())
     key.update(rec.time.tobytes())
     key.update(motion.angle.tobytes())
     key.update(str(rec.fps).encode())
@@ -290,6 +333,8 @@ def read_checkpoint(cache):
 
 def prepare(local, rec, motion, masks, region, network, hz, notify, quality):
     """Build the observed metric training dataset independently of the GPU trainer."""
+    if quality == "fast":
+        return quick.prepare(local, rec, motion, masks, region, network, hz, notify)
     interval = region.support
     origin = motion.pos[(region.core.start + region.core.stop) // 2]
     notify("Aligning the camera views")
@@ -376,6 +421,104 @@ def group_panels(panels, rec, span):
     ]
 
 
+def sources(cache, rec, motion, observations, exe, steps, hz, quality):
+    """Prefer completed higher-detail regions only in automatic mode.
+
+    Every candidate uses the exact input cameras, calibration, masks, trainer
+    and fit settings. Explicit quality or step overrides always stand alone.
+    """
+    choices = [(quality, steps)]
+    if quality == "auto":
+        choices = [("detail", 15400), ("refined", 8800), ("standard", 8800), ("fast", steps)]
+    return [(cache / "geometry" / builder_key(rec, motion, observations, exe, n, hz, q), q, n) for q, n in choices]
+
+
+def select_source(choices, region):
+    name = f"{region.support.start}-{region.support.stop}"
+    for root, q, n in choices[:-1]:
+        if read_checkpoint(root / name):
+            return root, q, n
+    return choices[-1]
+
+
+def _surface(folder, rec, motion, observations, tracks, span, cache, work, pavement, cancel):
+    """Road, verge and wheel contacts share vertical coordinates, so keep them ordered."""
+    roads = []
+    relief = verge.Relief()
+    for k, item in enumerate(work):
+        if cancel.is_set():
+            raise KeyboardInterrupt
+        start, stop = item.core.start, item.core.stop
+
+        def build_terrain(lo=start, hi=stop):
+            return terrain.build(rec, motion, observations, lo, hi, cache, workers=2, cancel=cancel)
+
+        rows = list(road_tiles(pavement / f"{start}-{stop}", folder, f"terrain-{k}", build_terrain))
+        for row in verge.enhance(
+            folder,
+            rec,
+            motion,
+            observations,
+            item.core,
+            rows,
+            cache,
+            relief=relief,
+            terrain_key=pavement.name,
+            workers=2,
+            cancel=cancel,
+        ):
+            roads.append(
+                dict(row, group=item.group, a=float(motion.distance[start]), b=float(motion.distance[stop - 1]))
+            )
+    actors = vehicles.write(folder, rec, motion, tracks, span, cache, relief=relief, cancel=cancel)
+    return roads, actors
+
+
+def _plan(choices, item, rec, motion, masks, network, hz, stage, cancel):
+    """A single CPU producer stays at most one region ahead of the GPU."""
+    if cancel.is_set():
+        raise KeyboardInterrupt
+    root, mode, steps = select_source(choices, item)
+    dest = root / f"{item.support.start}-{item.support.stop}"
+    saved = read_checkpoint(dest)
+    if saved is not None:
+        return mode, steps, dest, saved, None
+    if shutil.disk_usage(root).free < 2 * 1024**3:
+        raise OSError("less than 2 GiB available for the next 3D region")
+    if mode != "fast":
+        return mode, steps, dest, None, None
+    location = stage / dest.name
+    meta = quick.prepare(location, rec, motion, masks, item, network, hz, lambda s: print(s, flush=True), cancel=cancel)
+    return mode, steps, dest, None, (location, meta)
+
+
+def _pack(k, item, model, meta, folder, motion, signals, panels, mode, budget):
+    block = world.cloud(
+        folder,
+        f"cloud-{k}",
+        model,
+        np.asarray(meta["origin"]),
+        motion,
+        item.support,
+        item.bounds,
+        signals=signals,
+        panels=[p for p in panels if p["group"] == item.group],
+        white=meta.get("white"),
+    )
+    row = dict(
+        start=item.core.start,
+        stop=item.core.stop,
+        quality=mode,
+        training_steps=budget,
+        views=meta["views"],
+        landmarks=meta["landmarks"],
+        adjusted=meta.get("adjusted", False),
+        daylight_reference=meta.get("white"),
+        gaussians=block["count"] if block else 0,
+    )
+    return row, dict(block, group=item.group) if block else None
+
+
 def save(folder, rec, motion, observations, tracks, span, cache, steps, hz, progress, *, quality="standard"):
     """Build the whole persistent scene before opening a playback camera."""
     folder.mkdir(exist_ok=True, parents=True)
@@ -384,76 +527,93 @@ def save(folder, rec, motion, observations, tracks, span, cache, steps, hz, prog
         raise ValueError("the 3D trainer is missing. Run otrv setup-brush or set BRUSH")
     masks = survey.Masks(observations)
     network = Depth()
-    root = cache / "geometry" / builder_key(rec, motion, observations, exe, steps, hz, quality)
+    choices = sources(cache, rec, motion, observations, exe, steps, hz, quality)
     pavement = cache / "terrain" / terrain_key(rec, motion, observations)
-    root.mkdir(exist_ok=True, parents=True)
+    choices[-1][0].mkdir(exist_ok=True, parents=True)
     work = list(regions(rec, motion, span))
     progress(0, "Measuring signal changes")
     signals = lights.measure(rec, motion, observations, span, cache)
     progress(0, "Reconstructing signs from close views")
     observed = range(work[0].support.start, work[-1].support.stop)
-    panels = group_panels(signs.build(folder, rec, motion, observations, observed, cache), rec, span)
-    relief = verge.Relief()
-    info, clouds, roads, sky = [], [], [], []
-    for k, item in enumerate(work):
+    stop = Event()
+    info, clouds, sky = [], [], []
 
-        def notify(message, index=k):
-            progress(index / len(work), f"Region {index + 1}/{len(work)} • {message}")
-
-        model, meta = reconstruct(root, rec, motion, masks, item, network, exe, steps, hz, notify, quality)
-        if meta["sky"] is not None:
-            sky.append(meta["sky"])
-        notify("Preparing fixed scenery")
-        block = world.cloud(
-            folder,
-            f"cloud-{k}",
-            model,
-            np.asarray(meta["origin"]),
-            motion,
-            item.support,
-            item.bounds,
-            signals=signals,
-            panels=[panel for panel in panels if panel["group"] == item.group],
-            white=meta.get("white"),
+    def measure():
+        return group_panels(
+            signs.build(folder, rec, motion, observations, observed, cache, workers=2, cancel=stop), rec, span
         )
-        if block:
-            clouds.append(dict(block, group=item.group))
-        notify("Preparing road textures")
-        start, stop = item.core.start, item.core.stop
 
-        def build_terrain(lo=start, hi=stop):
-            return terrain.build(rec, motion, observations, lo, hi, cache)
+    # Fit one region on the GPU at a time. While it runs, decode at most one
+    # more region and pack completed models in order. The latter waits for sign
+    # measurements so it can remove duplicate Gaussians underneath each panel.
+    with (
+        tempfile.TemporaryDirectory(dir=choices[-1][0]) as staging,
+        ThreadPoolExecutor(max_workers=3) as cpu,
+        ThreadPoolExecutor(max_workers=1) as packing,
+    ):
 
-        rows = list(road_tiles(pavement / f"{start}-{stop}", folder, f"terrain-{k}", build_terrain))
-        notify("Estimating roadside height and texture")
-        for row in verge.enhance(
-            folder, rec, motion, observations, item.core, rows, cache, relief=relief, terrain_key=pavement.name
-        ):
-            roads.append(
-                dict(row, group=item.group, a=float(motion.distance[start]), b=float(motion.distance[stop - 1]))
-            )
-        info.append(
-            dict(
-                start=start,
-                stop=stop,
-                views=meta["views"],
-                landmarks=meta["landmarks"],
-                adjusted=meta.get("adjusted", False),
-                daylight_reference=meta.get("white"),
-                gaussians=block["count"] if block else 0,
-            )
-        )
+        def plan(item):
+            return cpu.submit(_plan, choices, item, rec, motion, masks, network, hz, Path(staging), stop)
+
+        def pack(k, item, model, meta, mode, budget):
+            if stop.is_set():
+                raise KeyboardInterrupt
+            return _pack(k, item, model, meta, folder, motion, signals, measured.result(), mode, budget)
+
+        try:
+            measured = cpu.submit(measure)
+            surface = cpu.submit(_surface, folder, rec, motion, observations, tracks, span, cache, work, pavement, stop)
+            planned = plan(work[0])
+            packed = []
+            for k, item in enumerate(work):
+
+                def notify(message, index=k):
+                    progress(index / len(work), f"Region {index + 1}/{len(work)} • {message}")
+
+                notify("Preparing camera views")
+                mode, budget, dest, saved, survey_data = planned.result()
+                for other in (measured, surface, *packed[-1:]):
+                    if other.done():
+                        other.result()
+                if k + 1 < len(work):
+                    planned = plan(work[k + 1])
+                if saved is not None:
+                    notify("Loading saved geometry")
+                    model, meta = saved
+                elif survey_data is not None:
+                    local, meta = survey_data
+                    dest.mkdir(parents=True, exist_ok=True)
+                    model, meta = fit_region(local, dest, meta, exe, budget, notify, mode)
+                    shutil.rmtree(local)
+                else:
+                    model, meta = reconstruct(
+                        dest.parent, rec, motion, masks, item, network, exe, budget, hz, notify, mode
+                    )
+                if meta["sky"] is not None:
+                    sky.append(meta["sky"])
+                packed.append(packing.submit(pack, k, item, model, meta, mode, budget))
+            progress(0.99, "Finishing road surfaces, signs and traffic")
+            panels = measured.result()
+            roads, actors = surface.result()
+            for done in packed:
+                row, block = done.result()
+                info.append(row)
+                if block:
+                    clouds.append(block)
+        finally:
+            stop.set()
+            for pool in (packing, cpu):
+                pool.shutdown(wait=True, cancel_futures=True)
     if not roads or not clouds:
         raise ValueError("no static 3D geometry survived reconstruction")
-    progress(1, "Placing traffic on the road")
-    actors = vehicles.write(folder, rec, motion, tracks, span, cache, relief=relief)
+    progress(1, "Saving the 3D scene")
     colour = np.median(sky, axis=0) if sky else [102, 121, 139]
     world.manifest(folder, rec, motion, span, roads, clouds, actors, colour, signals, panels)
     capture.install(folder)
     return dict(
         regions=info,
         quality=quality,
-        training_steps_per_region=steps,
+        training_steps_per_region=steps if quality != "auto" else None,
         road_tiles=len(roads),
         clouds=len(clouds),
         gaussians=sum(block["count"] for block in clouds),

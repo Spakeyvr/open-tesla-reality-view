@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import threading
 from contextlib import contextmanager
 from importlib import resources
@@ -12,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from ..render import chromium_args
-from ..serve import make_server
+from .readback import Frames
 
 VIEWER = (
     "world.html",
@@ -80,7 +81,8 @@ def viewer(folder, size):
     import cv2
     from playwright.sync_api import sync_playwright
 
-    with make_server(folder, 0) as server:
+    transfer = Frames(size)
+    with transfer.server(folder) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -94,18 +96,29 @@ def viewer(folder, size):
                     page = browser.new_page(viewport=dict(width=int(size[0]), height=int(size[1])))
                     errors = []
                     page.on("pageerror", lambda e: errors.append(str(e)))
-                    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+                    endpoint = re.compile(rf"http://127\.0\.0\.1:{server.server_port}/[0-9a-f]{{48}}")
+
+                    def console(msg):
+                        if msg.type != "error":
+                            return
+                        # The readback channel handles its own failed POSTs.
+                        # Missing models, shaders and scene assets remain fatal.
+                        if msg.text.startswith("Failed to load resource") and endpoint.fullmatch(msg.location["url"]):
+                            return
+                        errors.append(msg.text)
+
+                    page.on("console", console)
                     page.goto(f"http://127.0.0.1:{server.server_port}/?render=1")
                     page.evaluate("async () => {if(!window.world) throw Error('missing viewer');await window.world}")
 
-                    def frame(index, view=None):
+                    def frame(index, view=None, *, lossless=False):
                         data = page.evaluate(
-                            """async ([j, camera]) => {
+                            """async ([j, camera, lossless]) => {
                             const world=await window.world;
                             await world.render(j,camera);
-                            return world.canvas.toDataURL("image/jpeg",.988).split(",")[1];
+                            return world.canvas.toDataURL(lossless?"image/png":"image/jpeg",.988).split(",")[1];
                         }""",
-                            [int(index), view],
+                            [int(index), view, lossless],
                         )
                         if errors:
                             raise RuntimeError("\n".join(errors[-4:]))
@@ -114,6 +127,15 @@ def viewer(folder, size):
                             raise ValueError("invalid render")
                         return image
 
+                    def batch(start, count):
+                        images = transfer.read(page, start, count, recover=lambda j: frame(j, lossless=True))
+                        if errors:
+                            raise RuntimeError("\n".join(errors[-4:]))
+                        return images
+
+                    if transfer.limit >= 3:
+                        frame.batch = batch
+                        frame.limit = transfer.limit
                     yield frame
                 finally:
                     browser.close()

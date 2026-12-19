@@ -4,6 +4,11 @@ cd "$(dirname "$0")"
 repo="$(cd ../.. && pwd -P)"
 work="$(cd "${REALITY_WORK:-$repo/../../work}" && pwd -P)"
 weights="${OTRV_WEIGHTS:-$work/models/yolo26x-seg.pt}"
+fast_weights="${OTRV_FAST_WEIGHTS:-}"
+if [[ -n "$fast_weights" && ( "$fast_weights" != /* || ! -f "$fast_weights" || ! -r "$fast_weights" ) ]]; then
+    echo "Use an absolute path to a readable local file for OTRV_FAST_WEIGHTS" >&2
+    exit 1
+fi
 brush="${BRUSH:-$work/brush/brush-app-aarch64-apple-darwin/brush_app}"
 hf="${HF_HOME:-$work/hf}"
 browsers="${PLAYWRIGHT_BROWSERS_PATH:-$work/browsers}"
@@ -51,6 +56,9 @@ PLIST
 plutil -insert RealityRepo -string "$repo" "$stage/Info.plist"
 plutil -insert RealityWork -string "$work" "$stage/Info.plist"
 plutil -insert RealityWeights -string "$weights" "$stage/Info.plist"
+if [[ -n "$fast_weights" ]]; then
+    plutil -insert RealityFastWeights -string "$fast_weights" "$stage/Info.plist"
+fi
 plutil -insert RealityBrush -string "$brush" "$stage/Info.plist"
 plutil -insert RealityHF -string "$hf" "$stage/Info.plist"
 plutil -insert RealityBrowsers -string "$browsers" "$stage/Info.plist"
