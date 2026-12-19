@@ -1,0 +1,28 @@
+{
+  "description": "Two signal heads on the last approach. Both through lanes remain green while the front camera passes the crossbar. Centres use the calibrated six-frame-per-second front view. Texture crops use the original 36 fps recording.",
+  "imageSize": [960, 622],
+  "sourceSize": [2896, 1876],
+  "anchor": 104,
+  "samples": 135,
+  "overhang": [2.4, 8.3],
+  "centres": [
+    [68, 458.8, 266.2, 501.4, 266.4],
+    [83, 445.2, 250.1, 505.3, 250.7],
+    [93, 427, 224.3, 509.4, 225.8],
+    [100, 406.5, 189.2, 519.5, 191.1],
+    [104, 384, 155.7, 527.9, 157.9],
+    [108, 342.1, 97.9, 542.5, 99.6]
+  ],
+  "panels": [
+    {
+      "label": "Left lane",
+      "box": [1142, 426, 1176, 516],
+      "changes": [{"at": 0, "source": 624}]
+    },
+    {
+      "label": "Right lane",
+      "box": [1557, 427, 1629, 527],
+      "changes": [{"at": 0, "source": 624}]
+    }
+  ]
+}

@@ -20,6 +20,7 @@ from .road import Road, unit
 
 VEHICLES = {"car", "bus", "truck", "motorcycle", "bicycle"}
 SHEET = 2048
+MOTOR_VEHICLES = {"car", "truck", "bus"}
 
 
 @dataclass
@@ -36,13 +37,34 @@ class Hit:
     foot_height: float | None = None
 
 
+def distinct_vehicles(objects):
+    """Keep the best label when one silhouette is classified as both car and truck."""
+    seen = []
+    for obj in sorted(objects, key=lambda a: -a["score"]):
+        if obj["class"] in MOTOR_VEHICLES:
+            x, y, r, b = obj["box"]
+            area = (r - x) * (b - y)
+            for other, (u, v, s, t) in seen:
+                # Class-aware detection already handles boxes of the same class.
+                if obj["class"] == other:
+                    continue
+                overlap = max(0, min(s, r) - max(x, u)) * max(0, min(t, b) - max(y, v))
+                if overlap > 0.86 * (area + (s - u) * (t - v) - overlap):
+                    break
+            else:
+                seen.append((obj["class"], obj["box"]))
+                yield obj
+            continue
+        yield obj
+
+
 def lift(im, idx, objs, road, lead=None):
     """Project image boxes to a local road surface with calibrated fisheye rays."""
     cam = im.camera
     name = im.name.split("/")[0]
     corners = []
     objects = []
-    for a in objs:
+    for a in distinct_vehicles(objs):
         x, y, r, b = a["box"]
         if (
             a["class"] not in VEHICLES
@@ -142,6 +164,16 @@ def assignment(track: list[Hit], hit: Hit, mpu: float, fps: float) -> float:
     shift = np.linalg.norm(pred - hit.centre) / px
     ratio = np.max(np.abs(np.log(hit.pixels / last.pixels)))
     residual = np.linalg.norm(pos - hit.pos) * mpu
+    labels = {h.obj.get("class") for h in (old, last, hit)}
+    if len(labels) > 1 and labels <= MOTOR_VEHICLES and shift < 0.55 and ratio < 0.38:
+        # A class change can instantly alter the height prior and depth by several
+        # metres even when the box follows the predicted image motion. Compare
+        # all three estimates at the same physical height along their own rays.
+        def scaled(h):
+            return h.pos * mpu + h.ray * h.distance * (last.size[1] / h.size[1] - 1)
+
+        here = scaled(last)
+        residual = min(residual, np.linalg.norm(here + gain * (here - scaled(old)) - scaled(hit)))
     if residual > dt * 39 / fps + 0.24 * hit.distance or ratio > 0.9 * dt:
         return 20
     # More allowance for a fast first pass in a side camera before velocity is known.

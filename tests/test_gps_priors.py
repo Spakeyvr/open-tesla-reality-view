@@ -47,7 +47,12 @@ def test_sample_frame_enu_rejects_stationary_or_missing():
 
 
 def _make_colmap_db(db: Path, names: list[str]) -> None:
-    subprocess.run(["colmap", "database_creator", "--database_path", str(db)], check=True, capture_output=True)
+    try:
+        subprocess.run(["colmap", "database_creator", "--database_path", str(db)], check=True, capture_output=True)
+    except FileNotFoundError:
+        # A rig-only install uses COLMAP through its Python library.
+        pc = pytest.importorskip("pycolmap", minversion="4.2.1", reason="needs COLMAP or the rig extra")
+        pc.Database.open(db).close()
     conn = sqlite3.connect(db)
     conn.execute(
         "INSERT INTO cameras (camera_id, model, width, height, params, prior_focal_length) "
@@ -62,10 +67,7 @@ def _make_colmap_db(db: Path, names: list[str]) -> None:
 
 def test_write_pose_priors_writes_colmap_cartesian_blobs(tmp_path):
     db = tmp_path / "colmap.db"
-    try:
-        _make_colmap_db(db, ["front/00000.jpg", "front/00001.jpg", "back/00000.jpg"])
-    except FileNotFoundError:
-        pytest.skip("needs colmap binary")
+    _make_colmap_db(db, ["front/00000.jpg", "front/00001.jpg", "back/00000.jpg"])
     n = gps_priors.write_pose_priors(
         db,
         {0: np.array([1.0, 2.0, 0.0]), 1: np.array([3.0, 4.0, 0.0])},

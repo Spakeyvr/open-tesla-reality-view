@@ -1,7 +1,8 @@
 // Optional layers built from the same camera exposures as the splat.
-export async function makeReplay(THREE, features, scene, look, M, up, camera) {
+export async function makeReplay(THREE, features, scene, look, M, up, camera, lastPose = Infinity) {
   const loader = new THREE.TextureLoader();
   const surface = new THREE.Group();
+  const roadVisibility = [];
   scene.add(surface);
   const texture = async (url) => {
     const map = await loader.loadAsync(url).catch(async () => {
@@ -14,6 +15,12 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
   };
   if (features?.road) {
     const { tiles } = await fetch("road.json").then(r => r.json());
+    const axis = tile => {
+      const mid = Math.floor(tile.cols / 2);
+      return new THREE.Vector3().fromArray(tile.xyz, 3 * ((tile.rows - 1) * tile.cols + mid))
+        .sub(new THREE.Vector3().fromArray(tile.xyz, 3 * mid)).normalize();
+    };
+    const bends = tiles.some(tile => axis(tile).dot(axis(tiles[0])) < 0.84);
     await Promise.all(tiles.map(async tile => {
       const { rows, cols } = tile;
       const uv = [], faces = [];
@@ -30,7 +37,8 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
       g.setIndex(faces);
       g.computeVertexNormals(); // GTAO reads the mesh normals even for unlit road textures.
       const mat = new THREE.MeshBasicMaterial({ map: await texture(tile.map), side: THREE.DoubleSide,
-        transparent: true, depthWrite: false, toneMapped: false });
+        vertexColors: bends, transparent: true, depthWrite: false, toneMapped: false });
+      if (bends) roadVisibility.push(bendMask(THREE, g, tile, M, up, camera));
       mat.forceSinglePass = true;
       const mesh = new THREE.Mesh(g, mat);
       mesh.renderOrder = -20;
@@ -64,7 +72,11 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
   return {
     update(t, show, driving, distance = null, wait = false) {
       surface.visible = show;
+      if (show) for (const update of roadVisibility) update(distance !== null);
       updateLights?.(t, show && !driving);
+      // Pose interpolation stops at the last sampled camera. Keep the final
+      // observed vehicles with it until the next section of the recording.
+      t = Math.min(t, lastPose);
       for (const { body, frames, photo } of vehicles) {
         body.visible = show && !driving && t >= frames[0].t && t <= frames.at(-1).t;
         if (!body.visible) continue;
@@ -78,7 +90,8 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
         body.position.lerpVectors(a.p, b.p, k);
         if (photo) {
           forward.subVectors(camera.position, body.position);
-          const fade = Math.min(1, (t - frames[0].t) * 5 + (frames[0].t === 0 ? 1 : 0), (frames.at(-1).t - t) * 5);
+          const end = frames.at(-1).t;
+          const fade = Math.min(1, frames[0].t === 0 ? 1 : (t - frames[0].t) * 5, end >= lastPose ? 1 : (end - t) * 5);
           body.userData.blend(a, b, k, fade);
         } else forward.lerpVectors(a.f, b.f, k).normalize();
         left.crossVectors(up, forward).normalize();
@@ -87,6 +100,32 @@ export async function makeReplay(THREE, features, scene, look, M, up, camera) {
       }
       return backdrop?.(show && !driving ? distance : null, wait);
     },
+  };
+}
+
+// A projected ribbon has no knowledge of the trees and buildings between
+// the camera and a different street beyond a corner. Fade the far, crosswise
+// rows into the original scene while keeping the pavement around the car.
+function bendMask(T, geometry, { rows, cols, xyz }, M, up, camera) {
+  const opacity = new T.Float32BufferAttribute(new Float32Array(rows * cols * 4).fill(1), 4);
+  geometry.setAttribute("color", opacity);
+  const centres = Array.from({length: rows}, (_, i) =>
+    new T.Vector3().fromArray(xyz, 3 * (i * cols + Math.floor(cols / 2))));
+  const tangent = centres.map((_, i) => new T.Vector3()
+    .subVectors(centres[Math.min(i + 1, rows - 1)], centres[Math.max(0, i - 1)]).normalize());
+  const forward = new T.Vector3();
+  const smooth = T.MathUtils.smoothstep;
+  return chase => {
+    camera.getWorldDirection(forward).projectOnPlane(up).normalize();
+    let dirty = false;
+    for (let i = 0; i < rows; ++i) {
+      const crosswise = 1 - smooth(forward.dot(tangent[i]), 0.53, 0.84);
+      const alpha = chase ? 1 - crosswise * smooth(centres[i].distanceTo(camera.position) / M, 29, 55) : 1;
+      if (Math.abs(opacity.array[4 * i * cols + 3] - alpha) < 1e-5) continue;
+      for (let j = 0; j < cols; ++j) opacity.array[4 * (i * cols + j) + 3] = alpha;
+      dirty = true;
+    }
+    if (dirty) opacity.needsUpdate = true;
   };
 }
 

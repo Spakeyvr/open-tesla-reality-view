@@ -31,7 +31,7 @@ def triangulate(centres, rays, anchor):
     return p
 
 
-def layout(views, pixel, anchor, box, scale, up):
+def landmark(views, pixel, anchor):
     rays = []
     for view, xy in zip(views, pixel, strict=True):
         pt = view.camera.cam_from_img(xy)
@@ -47,13 +47,18 @@ def layout(views, pixel, anchor, box, scale, up):
     residual = float(np.median(errors))
     if not np.isfinite(residual) or residual > 6:
         raise SystemExit("signal marks disagree across views")
+    return p, residual
+
+
+def layout(views, pixel, anchor, box, scale, up):
+    p, residual = landmark(views, pixel, anchor)
     main = views[anchor]
     f = main.cam_from_world().rotation.matrix()[2]
     right = unit(np.cross(f, up))
     normal = unit(np.cross(up, right))
     x0, y0, x1, y1 = box
     w, h = np.array([x1 - x0, y1 - y0]) / scale
-    size = np.array([w, h]) * np.linalg.norm(p - centres[anchor]) / main.camera.params[0]
+    size = np.array([w, h]) * np.linalg.norm(p - main.projection_center()) / main.camera.params[0]
     return {
         "p": p.round(6).tolist(),
         "f": (-normal).round(6).tolist(),
@@ -109,6 +114,34 @@ def anchor_beam(frame, positions, mpu, extension=(0, 0)):
     return base64.b64encode(corrected.tobytes()).decode("ascii")
 
 
+def observations(model, poses, group, size):
+    """Look up one set of marks on a single rigid signal support."""
+    frames = [row[0] for row in group["centres"]]
+    if len(set(frames)) < 2 or any(i < 0 or i >= len(poses) for i in frames) or group["anchor"] not in frames:
+        raise SystemExit("invalid calibrated signal samples")
+    views = [model.find_image_with_name(f"front/{poses[i]:05d}.jpg") for i in frames]
+    if any(v is None or [v.camera.width, v.camera.height] != size for v in views):
+        raise SystemExit("signal image dimensions disagree with the calibrated poses")
+    columns = len(group["centres"][0]) - 1
+    if columns < 2 or columns % 2 or any(len(row) != columns + 1 for row in group["centres"]):
+        raise SystemExit("expected one pixel pair per marked point in every view")
+    pixels = np.array([row[1:] for row in group["centres"]], float).reshape(len(views), -1, 2)
+    if not np.isfinite(pixels).all() or np.any(pixels < 0) or np.any(pixels >= size):
+        raise SystemExit("signal marks must be inside the calibrated front image")
+    return views, frames.index(group["anchor"]), pixels
+
+
+def beam_depth(frame, beams, mpu):
+    """Apply constraints from the distant and near supports, keeping the original grid intact."""
+    corrected = None
+    for points, extension in beams:
+        new = anchor_beam(frame, points, mpu, extension)
+        if new is not None:
+            frame = {**frame, "depth": new}
+            corrected = new
+    return corrected
+
+
 def build(work: Path, data: Path, annotations: Path):
     try:
         import pycolmap as pc
@@ -131,18 +164,14 @@ def build(work: Path, data: Path, annotations: Path):
     doc = json.loads(out.read_text())
     model = pc.Reconstruction(work / "sparse/0")
     poses = meta.get("poseIndices", range(cfg["samples"]))
-    frames = [row[0] for row in cfg["centres"]]
-    if len(frames) < 2 or any(i < 0 or i >= len(poses) for i in frames) or cfg["anchor"] not in frames:
-        raise SystemExit("invalid calibrated signal samples")
-    anchor = frames.index(cfg["anchor"])
-    views = [model.find_image_with_name(f"front/{poses[i]:05d}.jpg") for i in frames]
-    if any(v is None or [v.camera.width, v.camera.height] != cfg["imageSize"] for v in views):
-        raise SystemExit("signal image dimensions disagree with the calibrated poses")
+    views, anchor, pixels = observations(model, poses, cfg, cfg["imageSize"])
+    if pixels.shape[1] != len(cfg["panels"]):
+        raise SystemExit("provide one set of observations per signal head")
     scale = np.array(cfg["sourceSize"]) / cfg["imageSize"]
-    pixels = np.array([row[1:] for row in cfg["centres"]], float).reshape(len(views), len(cfg["panels"]), 2)
+    up = unit(np.array(path["up"]))
     panels = []
     for i, spec in enumerate(cfg["panels"]):
-        item = layout(views, pixels[:, i], anchor, spec["box"], scale, unit(np.array(path["up"])))
+        item = layout(views, pixels[:, i], anchor, spec["box"], scale, up)
         states = []
         previous = -1
         for phase in spec["changes"]:
@@ -163,11 +192,17 @@ def build(work: Path, data: Path, annotations: Path):
     bg = work / "viewer/backdrop.json"
     if bg.exists():
         # Preserve the original depth and commit the override with the signals.
-        points = np.array([p["p"] for p in panels])
+        beams = [(np.array([p["p"] for p in panels]), cfg.get("overhang", (0, 0)))]
+        for group in cfg.get("crossbars", ()):
+            views, anchor, pixels = observations(model, poses, group, cfg["imageSize"])
+            if pixels.shape[1] < 2:
+                raise SystemExit("an additional support needs at least two landmarks")
+            points = [landmark(views, marks, anchor)[0].round(6) for marks in pixels.transpose(1, 0, 2)]
+            beams.append((np.array(points), group.get("overhang", (0, 0))))
         doc["signals"]["depth"] = {
             f["map"]: corrected
             for f in json.loads(bg.read_text()).get("front", [])
-            if (corrected := anchor_beam(f, points, path["metresPerUnit"], cfg.get("overhang", (0, 0)))) is not None
+            if (corrected := beam_depth(f, beams, path["metresPerUnit"])) is not None
         }
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(doc, allow_nan=False, separators=(",", ":")))

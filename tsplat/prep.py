@@ -8,7 +8,7 @@ work/<name>/
   pairs.txt                  rig-aware match list (same cam over time + overlapping neighbours; windows scale with fps)
   viewer/cams/<cam>.mp4      trimmed, downscaled clips for the side panel
   viewer/telemetry.json      SEI speed/GPS/steering at ~10 Hz (if the clip has it)
-  meta.json                  clip id, window (dur = frames actually extracted / fps), cameras
+  meta.json                  clip id, playback duration, cameras
 """
 
 from __future__ import annotations
@@ -693,8 +693,10 @@ def run(
         if clock:
             if len(set(counts.values())) > 1:
                 raise SystemExit("different synchronized frame counts after extraction")
-            hw4.save_window(out, clock, fade, min(counts.values()))
-        actual_dur = round(min(counts.values()) / fps, 3)
+            # A final six-Hz sample may represent fewer than six source frames.
+            actual_dur = hw4.save_window(out, clock, fade, min(counts.values()))
+        else:
+            actual_dur = round(min(counts.values()) / fps, 3)
         egodir = Path(index).parent / "egomask"
         print(ego_mask_summary(egodir, list(cams)))
         write_masks(out, list(cams), movers, egodir)

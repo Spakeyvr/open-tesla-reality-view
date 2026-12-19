@@ -19,7 +19,7 @@ Double-click **Open Drive.command** on macOS, or run `python3 replay.py` from th
 Press Ctrl+C in the terminal to stop playback and close the local server.
 
 - Use **Replay** to watch the chase view. **Camera** shows a recorded feed.
-- Select any camera thumbnail to compare it with the reconstruction.
+- Select any camera thumbnail to compare it with the reconstruction. **Fit both** shows the full frames.
 - Click the speed to switch units. The graph shows recorded speed. Amber ticks mark gaps.
 - Use the chapter picker, drag the timeline, or step one frame at a time with the arrow keys.
 - **Explore 3D** opens the current section at the selected time. Drag to orbit and press 1 to return.
@@ -39,6 +39,18 @@ def identity(path: Path):
 def camera_sources(data: Path, rows: list[dict], cam: str):
     """A clock alone cannot tell two encodes or different masks of the same drive apart."""
     return {stamp: identity(data / "RecentClips" / f"{stamp}-{cam}.mp4") for stamp, _, _ in drive.ranges(rows)}
+
+
+def reconstruction_sources(data: Path, rows: list[dict]):
+    """Fingerprint every video and optional fixed camera mask used by preparation."""
+    sources = {}
+    for cam in ingest.CAMS:
+        mask = data / "egomask" / f"{cam}.png"
+        sources[cam] = {
+            "videos": camera_sources(data, rows, cam),
+            "mask": identity(mask) if mask.is_file() else None,
+        }
+    return sources
 
 
 def cameras(data: Path, cache: Path):
@@ -239,6 +251,24 @@ def write_player(root: Path, manifest: dict):
     (root / "drive.json").write_text(json.dumps(manifest, separators=(",", ":"), allow_nan=False))
 
 
+def check_scene(src: Path, rows: list[dict], hz: float):
+    """The interactive view uses a separate set of camera files and telemetry per section."""
+    for required in ("scene.ply", "path.json", "telemetry.json"):
+        if not (src / required).is_file() or not (src / required).stat().st_size:
+            raise SystemExit(f"incomplete interactive scene in {src}: missing {required}")
+    path = json.loads((src / "path.json").read_text())
+    if set(path["cams"]) != set(ingest.CAMS) or abs(path["dur"] * hz - len(rows)) >= 0.5:
+        raise SystemExit(f"camera list or duration differs from the synchronized window in {src}")
+    telemetry = json.loads((src / "telemetry.json").read_text())
+    if [v.get("seq") for v in telemetry] != [v["seq"] for v in rows]:
+        raise SystemExit(f"interactive telemetry in {src} does not match the recorded exposures")
+    for cam in ingest.CAMS:
+        video = src / "cams" / f"{cam}.mp4"
+        if not video.is_file() or drive.count_frames(video, hz) != len(rows):
+            raise SystemExit(f"missing or truncated camera footage in {video}")
+        check_times(video, hz, len(rows))
+
+
 def build(work: Path, plan_path: Path, data: Path, movies: Path, feeds: Path, dest: Path):
     from .__main__ import VIEWER_FILES, install_viewer
 
@@ -249,6 +279,10 @@ def build(work: Path, plan_path: Path, data: Path, movies: Path, feeds: Path, de
     dest = dest.expanduser().absolute()
     if dest.exists():
         raise SystemExit(f"{dest} already exists. Choose a new drive folder.")
+    for entry in plan:
+        root = work / entry["name"]
+        rows = json.loads((root / hw4.CLOCK).read_text())["frames"]
+        check_scene(root / "viewer", rows, clock["fps"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".drive-") as tmp:
         stage = Path(tmp) / "bundle"
@@ -264,8 +298,6 @@ def build(work: Path, plan_path: Path, data: Path, movies: Path, feeds: Path, de
         for entry in plan:
             name = entry["name"]
             src = work / name / "viewer"
-            if not all((src / f).is_file() for f in ("scene.ply", "path.json", "telemetry.json")):
-                raise SystemExit(f"incomplete interactive scene for {name}")
             install_viewer(src)
             bundle.copy_scene(src, scene / "scenes" / name, VIEWER_FILES)
             print(f"Included interactive scene {name}.", flush=True)

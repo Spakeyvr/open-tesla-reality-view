@@ -118,8 +118,9 @@ def recipe(data, weights, dest, device, threads):
         if name == "signal":
             traffic.extend(["--queue", HERE / "hw4-queue.json"])
         yield tuple(traffic)
-        if name == "signal":
-            yield ("signals", name, "--data", data, "--panels", HERE / "hw4-lights.json")
+        panels = {"detail": "hw4-junction.json", "signal": "hw4-lights.json", "road05b": "hw4-through.json"}
+        if name in panels:
+            yield ("signals", name, "--data", data, "--panels", HERE / panels[name])
         start = (row["showFrom"] - row["globalIndex"]) / 36
         end = (row["showUntil"] - row["globalIndex"]) / 36
         yield (
@@ -188,6 +189,7 @@ def main():
     log = WORK / ".hw4-progress.json"
     signature = {
         "clock": playback.identity(clock),
+        "sources": playback.reconstruction_sources(args.data, rows["frames"]),
         "weights": playback.identity(args.weights),
         "examples": {f.name: playback.identity(f) for f in HERE.glob("hw4-*.json")},
         "commands": commands,

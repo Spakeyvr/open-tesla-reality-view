@@ -64,7 +64,8 @@ def copy_scene(src: Path, scene: Path, names: tuple[str, ...]) -> None:
             shutil.copytree(src / name, scene / name, ignore=shutil.ignore_patterns(".*"))
     # Always use the built-in car. Private user-installed models and music do not belong in an export.
     features = json.loads((src / "features.json").read_text())
-    features.update({"model": False, "sounds": []})
+    # A portable replay must stay local even if a future recording includes GPS.
+    features.update({"model": False, "sounds": [], "offline": True})
     (scene / "features.json").write_text(json.dumps(features))
 
 

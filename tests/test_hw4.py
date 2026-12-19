@@ -110,6 +110,14 @@ def test_exact_extraction_option(tmp_path, monkeypatch):
     assert "-fps_mode" in args
 
 
+def test_last_short_sample_does_not_extend_playback_across_a_cut(tmp_path):
+    rows = [dict(stamp=TS, index=i, seq=i + 1, elapsed=i / 36, yaw=0) for i in range(13)]
+    clock = {"frames": rows, "fps": 36, "step": 6}
+    assert hw4.save_window(tmp_path, clock, None, 3) == 13 / 36
+    assert hw4.save_window(tmp_path, clock, {"kept_frames": [1, 2]}, 2) == 7 / 36
+    assert json.loads((tmp_path / hw4.CLOCK).read_text())["frames"] == rows[6:]
+
+
 def test_vehicle_coordinates_and_lens_priors():
     for name in ingest.CAMS:
         rot, p = rig.camera_to_vehicle(name)

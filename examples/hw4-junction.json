@@ -1,0 +1,49 @@
+{
+  "description": "Left turn. The far signal changes from a green arrow to amber at frame 252. The extra crossbar uses the unlit backs of the three heads closest to the camera as landmarks.",
+  "imageSize": [1152, 746],
+  "sourceSize": [2896, 1876],
+  "samples": 120,
+  "anchor": 36,
+  "overhang": [2.4, 3.6],
+  "centres": [
+    [30, 619, 247, 709, 252, 789, 258],
+    [33, 625, 238, 720, 244, 806, 251],
+    [36, 640, 230, 745, 236, 837, 244],
+    [39, 690, 243, 803, 249, 904, 258],
+    [42, 790, 224, 914, 232, 1023, 242]
+  ],
+  "panels": [
+    {
+      "label": "Turn arrow",
+      "box": [1852, 498, 1920, 670],
+      "changes": [
+        {"at": 0, "source": 246},
+        {"at": 252, "source": 252, "box": [1950, 478, 2022, 654]},
+        {"at": 253, "source": 258, "box": [2064, 456, 2136, 636]}
+      ]
+    },
+    {
+      "label": "Centre through lane",
+      "box": [2156, 536, 2220, 668],
+      "changes": [{"at": 0, "source": 246}]
+    },
+    {
+      "label": "Right through lane",
+      "box": [2426, 559, 2486, 688],
+      "changes": [{"at": 0, "source": 246}]
+    }
+  ],
+  "crossbars": [
+    {
+      "anchor": 6,
+      "overhang": [10, 18],
+      "centres": [
+        [0, 188, 115, 336, 113, 504, 109],
+        [3, 179, 112, 330, 109, 501, 107],
+        [6, 162, 100, 318, 97, 497, 94],
+        [9, 136, 82, 302, 78, 494, 75],
+        [12, 102, 62, 278, 55, 484, 49]
+      ]
+    }
+  ]
+}

@@ -47,6 +47,7 @@
         </div>
         <div class="readout"><button id="units" title="Change speed unit"><strong id="speed">0</strong><small id="unit">km/h</small></button></div>
         <div id="jump" role="status" hidden></div>
+        <button id="fit" hidden title="Show the full width of both frames" aria-pressed="false">Fit both</button>
         <button id="start" aria-label="Start replay"><svg><use href="#svg-play"/></svg></button>
         <div id="error" role="alert" hidden></div>
       </div>
@@ -101,6 +102,7 @@
     <p>The road and surroundings come from the six recorded cameras. The chase camera, vehicle positions, hidden surfaces and blue path are estimates for offline replay. The speed comes from the recording.</p>
     <p>The graph shows recorded speed. Amber ticks mark missing exposures. Playback skips these gaps. Select a jump to inspect it.</p>
     <div id="gaps"></div>
+    <p>Compare centres both images on the lane. Choose <b>Fit both</b> to see the full frames. Camera mode shows the full recording from the selected camera.</p>
     <p>Press <kbd>Space</kbd> to play or pause. Use <kbd>←</kbd> or <kbd>→</kbd> to step one frame. Hold Shift to skip five seconds. Press <kbd>F</kbd> for full screen.</p>
     <p id="credits" hidden></p>
   </dialog>

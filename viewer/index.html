@@ -531,7 +531,7 @@ if (!look) {
 look.adoptCar(carApi.group); // the built-in car, or the user's model if it already finished loading
 window.otrvLook = look; // test hook: quality level, targets
 const replay = (FEATURES?.road || FEATURES?.traffic || FEATURES?.backdrop)
-  ? await import("./replay.js").then(m => m.makeReplay(THREE, FEATURES, scene, look, M, UP, camera))
+  ? await import("./replay.js").then(m => m.makeReplay(THREE, FEATURES, scene, look, M, UP, camera, frames.at(-1).t))
   : null;
 
 // ---- recorded path: Catmull-Rom positions and (smoothed) headings ----
@@ -1689,7 +1689,7 @@ async function buildMapLayer() {
 // drone shots). The first time it is turned on a one-line notice says so. Without tiles the GPS track,
 // the minimap polyline and everything else still work on the dark background.
 const MAP_NOTICE = "Map tiles load from Esri and reveal this drive's approximate location.";
-const MAP_FORCED_OFF = Q.get("map") === "0";
+const MAP_FORCED_OFF = FEATURES?.offline || Q.get("map") === "0";
 let mapOn = false, mapBuilt = Promise.resolve();
 const tilesOn = () => mapOn && mapLayer.ready;
 function setMap(on, { remember = true } = {}) {

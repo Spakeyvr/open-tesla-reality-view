@@ -132,6 +132,7 @@ async function start() {
   function show(next) {
     mode = next;
     stage.dataset.mode = mode;
+    byId("fit").hidden = mode !== "split";
     byId("sourceName").textContent = cameraNames[selected];
     document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.mode === mode)));
     for (const [cam, tile] of Object.entries(tiles))
@@ -229,7 +230,14 @@ async function start() {
   byId("prev").onclick = () => step(-1);
   byId("next").onclick = () => step(1);
   byId("units").onclick = () => { metric = !metric; update(index); };
-  stage.addEventListener("click", e => { if (!e.target.closest("#units")) toggle(); });
+  byId("fit").onclick = e => {
+    const fit = stage.dataset.fit !== "true";
+    stage.dataset.fit = String(fit);
+    e.currentTarget.setAttribute("aria-pressed", String(fit));
+    e.currentTarget.textContent = fit ? "Fill" : "Fit both";
+    e.currentTarget.title = fit ? "Zoom in on the centre of both frames" : "Show the full width of both frames";
+  };
+  stage.addEventListener("click", e => { if (!e.target.closest("#units,#fit")) toggle(); });
   stage.addEventListener("dblclick", e => { if (!e.target.closest("button")) fullscreen(); });
   byId("chapter").onchange = e => seek(chapters[+e.target.value].begin);
   byId("info").onclick = () => { pause(); byId("about").showModal(); };

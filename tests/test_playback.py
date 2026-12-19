@@ -104,6 +104,27 @@ def make_plan(root):
     return plan, clock
 
 
+def test_rebuild_detects_changes_to_video_or_camera_mask_with_same_clock(tmp_path):
+    from tsplat import ingest
+
+    stamp = "2000-01-01_12-00-00"
+    rows = [{"stamp": stamp, "index": 0}]
+    clips = tmp_path / "RecentClips"
+    clips.mkdir()
+    for cam in ingest.CAMS:
+        (clips / f"{stamp}-{cam}.mp4").write_bytes(b"first")
+    before = playback.reconstruction_sources(tmp_path, rows)
+    (clips / f"{stamp}-back.mp4").write_bytes(b"other")
+    after = playback.reconstruction_sources(tmp_path, rows)
+    assert before["back"]["videos"] != after["back"]["videos"]
+    assert before["front"] == after["front"]
+    (tmp_path / "egomask").mkdir()
+    (tmp_path / "egomask/back.png").write_bytes(b"mask")
+    masked = playback.reconstruction_sources(tmp_path, rows)
+    assert after["back"]["mask"] is None and masked["back"]["mask"]
+    assert after["back"]["videos"] == masked["back"]["videos"]
+
+
 def test_drive_plan_retains_clock_and_local_scene_offsets(tmp_path):
     plan, clock = make_plan(tmp_path)
     assert playback.validate(plan, clock, tmp_path) == 8
@@ -238,6 +259,31 @@ def test_full_drive_comparison_uses_import_clock_without_a_run():
     assert args.name is None and args.start == 0
 
 
+def test_interactive_camera_and_telemetry_order_before_assembly(tmp_path, monkeypatch):
+    scene = tmp_path / "viewer"
+    (scene / "cams").mkdir(parents=True)
+    rows = [{"seq": 114}, {"seq": 117}]
+    (scene / "scene.ply").write_bytes(b"ply")
+    path = {"cams": list(playback.ingest.CAMS), "dur": 2 / 36}
+    (scene / "path.json").write_text(json.dumps(path))
+    (scene / "telemetry.json").write_text(json.dumps(rows[::-1]))
+    with pytest.raises(SystemExit, match="interactive telemetry"):
+        playback.check_scene(scene, rows, 36)
+    (scene / "telemetry.json").write_text(json.dumps(rows))
+    with pytest.raises(SystemExit, match="truncated camera"):
+        playback.check_scene(scene, rows, 36)
+    for cam in path["cams"]:
+        (scene / f"cams/{cam}.mp4").touch()
+    checked = []
+    monkeypatch.setattr(playback.drive, "count_frames", lambda *args: 2)
+    monkeypatch.setattr(playback, "check_times", lambda video, hz, n: checked.append((video.stem, hz, n)))
+    playback.check_scene(scene, rows, 36)
+    assert checked == [(cam, 36, 2) for cam in path["cams"]]
+    (scene / "path.json").write_text(json.dumps({**path, "dur": 1 / 6}))
+    with pytest.raises(SystemExit, match="duration"):
+        playback.check_scene(scene, rows, 36)
+
+
 def test_sample_plan_linked_annotations():
     examples = Path(__file__).resolve().parents[1] / "examples"
     doc = json.loads((examples / "hw4-drive.json").read_text())
@@ -270,6 +316,24 @@ def test_measured_light_plane_corrects_ghosts_only_near_the_crossbar():
     assert after[15, 30] == 6000 and after[15, 12] == 18000 and after[6, 30] == 18000
     assert signals.anchor_beam(frame, -lamps, 1) is None
     assert signals.anchor_beam(frame, lamps[:1], 1) is None
+    front = lamps / 2
+    both = signals.beam_depth(frame, [(lamps, (0, 0)), (front, (0, 0))], 1)
+    assert np.frombuffer(base64.b64decode(both), "<u2").reshape(before.shape)[15, 30] == 3000
+    assert base64.b64decode(frame["depth"]) == before.tobytes()
+    assert signals.beam_depth(frame, [(-front, (0, 0))], 1) is None
+
+
+def test_signal_observations_require_complete_marks_in_known_views():
+    from types import SimpleNamespace
+
+    view = SimpleNamespace(camera=SimpleNamespace(width=960, height=622))
+    scene = SimpleNamespace(find_image_with_name=lambda name: view)
+    marks = {"anchor": 0, "centres": [[0, 50, 20], [1, 25, 30]]}
+    views, anchor, xy = signals.observations(scene, [2, 4], marks, [960, 622])
+    assert views == [view, view] and anchor == 0 and xy.shape == (2, 1, 2)
+    for bad in ([1, 25], [0, 23, 45], [1, 960, 30], [2, 100, 50], [1, 20, np.nan]):
+        with pytest.raises(SystemExit):
+            signals.observations(scene, [2, 4], {"anchor": 0, "centres": [marks["centres"][0], bad]}, [960, 622])
 
 
 def test_sample_recipe_uses_valid_commands_and_exact_visible_intervals(tmp_path):
@@ -291,6 +355,7 @@ def test_sample_recipe_uses_valid_commands_and_exact_visible_intervals(tmp_path)
         assert movie.start * 36 + row["globalIndex"] == pytest.approx(row["showFrom"])
         assert movie.end * 36 + row["globalIndex"] == pytest.approx(row["showUntil"])
     assert commands[-1].startswith("otrv drive ")
+    assert {a.name for a in args if getattr(a, "panels", None)} == {"detail", "signal", "road05b"}
 
 
 def test_slope_for_a_bridge_uses_the_local_camera_path():

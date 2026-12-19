@@ -242,8 +242,8 @@ def window(index: Path, selected: list[dict], start: float, dur: float, fps: flo
     return {"fps": hz, "frames": chosen, "step": round(hz / fps)}
 
 
-def save_window(work: Path, clock: dict, trim: dict | None, count: int) -> None:
-    """Map filenames, video frame indices and elapsed time to the same exposure."""
+def save_window(work: Path, clock: dict, trim: dict | None, count: int) -> float:
+    """Write the exposure map and return the duration of the retained source frames."""
     first = trim["kept_frames"][0] if trim else 0
     step = clock["step"]
     frames = clock["frames"][first * step : (first + count) * step]
@@ -258,3 +258,4 @@ def save_window(work: Path, clock: dict, trim: dict | None, count: int) -> None:
         )
         for j, r in enumerate(samples):
             dst.writerow([j, r["stamp"], r["index"], r["seq"], r["elapsed"], r["yaw"]])
+    return len(frames) / clock["fps"]

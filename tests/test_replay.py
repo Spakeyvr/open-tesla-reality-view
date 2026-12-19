@@ -130,7 +130,7 @@ def test_bundle_uses_only_viewer_files_and_never_clobbers(tmp_path):
     assert (dest / "scene/scene.ply").is_file()
     assert not (dest / "scene/scene_raw.ply").exists()
     assert not (dest / "scene/raw.txt").exists()
-    assert json.loads((dest / "scene/features.json").read_text()) == {"model": False, "sounds": []}
+    assert json.loads((dest / "scene/features.json").read_text()) == {"model": False, "sounds": [], "offline": True}
     compile((dest / "replay.py").read_text(), "replay.py", "exec")
     with pytest.raises(SystemExit, match="already exists"):
         bundle.build(src, dest, ("index.html",))
@@ -160,6 +160,34 @@ def test_tracking_separates_crossing_detections_and_survives_a_missing_frame():
     assert sorted(map(len, tracks)) == [9, 10]
     for track in tracks:
         assert len({h.obj["class"] for h in track}) == 1
+
+
+def test_vehicle_duplicate_classes_do_not_split_a_lead_track():
+    def obj(kind, score, x):
+        return {"box": [x, 310, x + 65, 357], "class": kind, "score": score}
+
+    sedan, other = obj("car", 0.9, 449), obj("truck", 0.62, 468)
+    mixed = [obj("truck", 0.47, 448), sedan, other]
+    assert list(actors.distinct_vehicles(mixed)) == [sedan, other]
+    batches = []
+    for i in range(10):
+        # A temporary label change shifts the range prior but leaves pixel motion intact.
+        height = 2 if i in (3, 5) else 1.5
+        depth = height * 24
+        hit = actors.Hit(
+            i,
+            "front",
+            obj("truck" if height == 2 else "car", 0.8, 449),
+            np.array([481, 333]),
+            np.array([65, 47]),
+            np.array([0, 0, depth + i * 4]),
+            np.array([0, 0, 1]),
+            np.array([height * 1.4, height]),
+            depth,
+        )
+        batches.append([hit])
+    assert [len(track) for track in actors.link(batches, 1, 6)] == [10]
+    assert [len(track) for track in actors.link(batches, 1, 6, breaks={6})] == [6, 4]
 
 
 def test_fixed_rig_rescales_only_pixel_parameters():
