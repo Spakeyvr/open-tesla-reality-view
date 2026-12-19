@@ -9,6 +9,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.optimize import least_squares
 
+from . import clearance
 from .geometry import flat, lenses, yaw
 from .recording import Reader, Recording
 
@@ -35,10 +36,79 @@ def flow_pairs(a, b):
     return np.column_stack([p[valid, 0], q[valid, 0]])
 
 
-def correspondences(rec: Recording, cache: Path, span: range, visual: bool, *, cancel=None):
+def _cached_measurements(path, length):
+    """Treat a partial or damaged motion cache as a miss."""
+    import zipfile
+
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            pairs, frames, sky = data["pairs"], data["frames"], data["sky"]
+        if (
+            pairs.ndim != 2
+            or pairs.shape[1] != 6
+            or pairs.dtype.kind != "f"
+            or not np.isfinite(pairs).all()
+            or np.any((pairs[:, :2] < 0) | (pairs[:, :2] >= length))
+            or frames.ndim != 1
+            or frames.dtype.kind != "i"
+            or np.any((frames < 0) | (frames >= length))
+            or np.any(np.diff(frames) <= 0)
+            or sky.dtype != np.uint8
+            or (len(frames) and sky.shape != (len(frames), clearance.PACKED))
+        ):
+            return None
+        return pairs, frames, sky
+    except (OSError, EOFError, ValueError, TypeError, IndexError, KeyError, zipfile.BadZipFile):
+        return None
+
+
+def _measurements(reader, stream, path, visual, cancel):
+    """Keep the original flow cadence. Take a small sky mask from an existing decode."""
+    from tempfile import TemporaryDirectory
+
     import cv2
 
-    output = []
+    length = len(stream.pts)
+    cached = _cached_measurements(path, length)
+    if cached is not None:
+        return cached
+    step = max(1, round(float(stream.fps) / 12))
+    spacing = max(step, round(float(stream.fps) * 0.42))
+    jump = step if visual else spacing
+    matches, masks, frames = [], [], []
+
+    def grey(j):
+        pic = cv2.resize(reader.frame(stream, j), FLOW_SIZE, interpolation=cv2.INTER_AREA)
+        if not frames or j - frames[-1] >= spacing:
+            masks.append(clearance.mask(pic))
+            frames.append(j)
+        return cv2.cvtColor(pic, cv2.COLOR_BGR2GRAY)
+
+    index, current = -1, None
+    for i in range(0, length - step, jump):
+        if cancel is not None and cancel.is_set():
+            raise KeyboardInterrupt
+        prev = current if index == i else grey(i)
+        index = i + step
+        current = grey(index)
+        p = flow_pairs(prev, current)
+        if len(p):
+            matches.append(np.column_stack([np.full(len(p), i), np.full(len(p), index), p]))
+    pairs = np.concatenate(matches) if matches else np.empty((0, 6))
+    indices = np.asarray(frames, dtype=int)
+    sky = np.asarray(masks, dtype=np.uint8).reshape(-1, clearance.PACKED)
+    if cancel is not None and cancel.is_set():
+        raise KeyboardInterrupt
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        dest = Path(tmp) / "flow.npz"
+        np.savez_compressed(dest, pairs=pairs, frames=indices, sky=sky)
+        dest.replace(path)
+    return pairs, indices, sky
+
+
+def correspondences(rec: Recording, cache: Path, span: range, visual: bool, *, cancel=None):
+    output, samples = [], []
     with Reader() as reader:
         for clip in rec.clips:
             if cancel is not None and cancel.is_set():
@@ -47,42 +117,15 @@ def correspondences(rec: Recording, cache: Path, span: range, visual: bool, *, c
             stream = clip.streams["front"]
             if a >= span.stop or a + len(stream.pts) <= span.start:
                 continue
-            path = cache / "motion" / f"{stream.digest}-{'dense' if visual else 'sparse'}-v1.npz"
-            if not path.exists():
-                step = max(1, round(float(stream.fps) / 12))
-                jump = step if visual else max(step, round(float(stream.fps) * 0.42))
-                matches = []
-                index = -1
-                current = None
-                for i in range(0, len(stream.pts) - step, jump):
-                    if cancel is not None and cancel.is_set():
-                        raise KeyboardInterrupt
-
-                    def grey(j, stream=stream):
-                        rgb = reader.frame(stream, j)
-                        return cv2.cvtColor(
-                            cv2.resize(rgb, FLOW_SIZE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY
-                        )
-
-                    prev = current if index == i else grey(i)
-                    index = i + step
-                    current = grey(index)
-                    p = flow_pairs(prev, current)
-                    if len(p):
-                        matches.append(np.column_stack([np.full(len(p), i), np.full(len(p), index), p]))
-                pairs = np.concatenate(matches) if matches else np.empty((0, 6))
-                path.parent.mkdir(parents=True, exist_ok=True)
-                from tempfile import TemporaryDirectory
-
-                with TemporaryDirectory(dir=path.parent) as tmp:
-                    dest = Path(tmp) / "flow.npz"
-                    np.savez_compressed(dest, pairs=pairs)
-                    dest.replace(path)
-            with np.load(path, allow_pickle=False) as data:
-                m = data["pairs"]
-            m[:, :2] += a
-            output.append(m)
-    return np.concatenate(output)
+            path = cache / "motion" / f"{stream.digest}-{'dense' if visual else 'sparse'}-v2.npz"
+            pairs, frames, sky = _measurements(reader, stream, path, visual, cancel)
+            if len(frames):
+                aspect = stream.size[0] / stream.size[1]
+                samples.append((frames + a, np.full(len(frames), aspect), sky))
+            pairs[:, :2] += a
+            output.append(pairs)
+    pairs = np.concatenate(output) if output else np.empty((0, 6))
+    return pairs, clearance.Evidence.from_clips(rec, samples)
 
 
 def _speed_path(pair, column, velocity, count):
@@ -182,6 +225,7 @@ class Motion:
     distance: np.ndarray
     align: np.ndarray
     sources: dict
+    clear_sky: clearance.Evidence | None = None
 
     def to_world(self, point, frame):
         return self.pos[frame] + yaw(point, self.angle[frame])
@@ -247,7 +291,7 @@ def estimate(rec: Recording, cache: Path, span: range, *, cancel=None) -> Motion
     # A trimmed movie still needs motion in earlier and later camera files for
     # tracking and disocclusion. Missing poses would collapse those files to a
     # standstill, bringing an unbounded number of frames into the spatial window.
-    matches = correspondences(rec, cache, range(n) if visual.any() else span, visual.any(), cancel=cancel)
+    matches, clear_sky = correspondences(rec, cache, range(n) if visual.any() else span, visual.any(), cancel=cancel)
     if visual.any():
         v, s = fallback(matches, rec, lenses(START)["front"])
         speed[visual], turn[visual] = v[visual], s[visual]
@@ -271,4 +315,4 @@ def estimate(rec: Recording, cache: Path, span: range, *, cancel=None) -> Motion
     pos = axle + yaw(np.array([0, 0, 1.4]), angle)
     align = calibrate(matches, pos, angle)
     sources = dict(visual_frames=int(visual.sum()), heading_frames=int(heading_count), sei_frames=int(n - visual.sum()))
-    return Motion(pos, angle, speed, np.cumsum(abs(ds)), align, sources)
+    return Motion(pos, angle, speed, np.cumsum(abs(ds)), align, sources, clear_sky)

@@ -67,7 +67,7 @@ def test_sei_stays_authoritative(monkeypatch, tmp_path: Path):
 
     def pairs(rec, cache, span, visual, *, cancel=None):
         assert not visual
-        return np.empty((0, 6))
+        return np.empty((0, 6)), None
 
     monkeypatch.setattr(motion, "fallback", fail)
     monkeypatch.setattr(motion, "correspondences", pairs)

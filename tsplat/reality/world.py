@@ -10,18 +10,19 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from .. import splats
-from . import capture, chase, contrast, support
+from . import capture, chase, clearance, contrast, support
 from .survey import TO_SCENE
 
 
-def point_data(ply, offset, motion, interval, *, white=None):
+def point_data(ply, offset, motion, interval, *, white=None, bounds=None):
     """Prune the swept car volume and superseded ground, preserving vertical objects."""
     xyz = ply.xyz() + offset @ TO_SCENE
     idx = np.arange(interval.start, interval.stop)
     route = motion.pos[idx] @ TO_SCENE
     scale = ply.scales()
     alpha = ply.opacity()
-    rgb = contrast.decode(ply.rgb(), white)
+    encoded = ply.rgb()
+    rgb = contrast.decode(encoded, white)
     quat = np.column_stack([ply.data[f"rot_{k}"] for k in (1, 2, 3, 0)])
     good = np.isfinite(np.column_stack([xyz, scale, alpha, rgb, quat])).all(axis=1)
     if not good.all():
@@ -38,6 +39,14 @@ def point_data(ply, offset, motion, interval, *, white=None):
     chainage = motion.distance[idx[which]]
     xyz, scale, quat = xyz[good], scale[good], quat[good]
     alpha = support.opacity(xyz, scale, quat, alpha[good], dist[good], above[good])
+    if white is not None or motion.clear_sky is not None:
+        owned = alpha > 1.5 / 255
+        if bounds is not None:
+            owned &= (chainage[good] >= bounds[0]) & (chainage[good] < bounds[1])
+        if motion.clear_sky is not None:
+            alpha = motion.clear_sky.filter(xyz, scale, alpha, dist[good], above[good], motion, interval, owned=owned)
+        if white is not None:
+            alpha = clearance.daylight_opacity(xyz, scale, alpha, encoded[good], dist[good], above[good], owned=owned)
     return xyz, scale, quat, rgb[good], alpha, chainage[good]
 
 
@@ -104,7 +113,7 @@ def signal_mask(xyz, signals):
 
 
 def cloud(folder, name, model, offset, motion, interval, bounds=None, *, signals=(), white=None, panels=()):
-    points = point_data(splats.read_ply(model), offset, motion, interval, white=white)
+    points = point_data(splats.read_ply(model), offset, motion, interval, white=white, bounds=bounds)
     distance = points[-1]
     sel = np.ones(len(distance), bool) if bounds is None else (distance >= bounds[0]) & (distance < bounds[1])
     sel &= points[4] > 1.5 / 255  # smaller contributions disappear in the 8-bit playback format
