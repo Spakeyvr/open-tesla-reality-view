@@ -369,6 +369,24 @@ def test_slope_for_a_bridge_uses_the_local_camera_path():
     assert abs(up @ (xyz[8] - xyz[1])) < 1e-6
 
 
+def test_sky_tint_matches_channels_preserves_detail_and_leaves_ground_alone():
+    pytest.importorskip("cv2")
+    from tsplat import horizon
+
+    view = {"R": np.eye(3).ravel(), "frustum": [-0.5, -0.3, 0.5, 0.3]}
+    up = np.array([0, -1.0, 0])
+    image = np.full((144, 288, 3), 140, np.uint8)
+    image[:, 143:145] -= 40
+    sky = np.ones(image.shape[:2], "f")
+    corrected = horizon.match_sky(image, sky, view, up, [0.65, 0.6, 0.55])
+    assert corrected[30, 50, 2] > corrected[30, 50, 1] > corrected[30, 50, 0]
+    assert int(corrected[30, 142, 1]) - int(corrected[30, 143, 1]) >= 39
+    np.testing.assert_array_equal(corrected[90:], image[90:])
+    dark = image // 4
+    np.testing.assert_array_equal(horizon.match_sky(dark, sky * 0, view, up, [0.6] * 3), dark)
+    np.testing.assert_array_equal(horizon.match_sky(image, sky, view, up, None), image)
+
+
 def test_reprojected_horizon_never_reintroduces_a_masked_vehicle():
     pytest.importorskip("cv2")
     from tsplat import horizon

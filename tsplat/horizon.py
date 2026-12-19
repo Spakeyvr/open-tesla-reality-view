@@ -83,6 +83,42 @@ def alpha(keep, inv, camera, strength):
     return np.clip(mask * 255, 0, 255).astype("uint8")
 
 
+def match_sky(image, sky, frame, up, reference):
+    """Reduce lens tint at seams without replacing clouds, wires or tree silhouettes.
+
+    The windscreen darkens the front image near its upper edge. Estimate only
+    the broad colour bias, using a common horizon sample from this same scene.
+    Input is OpenCV BGR. The sky reference in path.json is normalized RGB.
+    """
+    import cv2
+
+    if reference is None:
+        return image
+    h, w = sky.shape
+    cols, rows = 72, 36
+    bgr = cv2.resize(image, (cols, rows), interpolation=cv2.INTER_AREA).astype("f")
+    prior = cv2.resize(sky.astype("f"), (cols, rows), interpolation=cv2.INTER_AREA)
+    axis = np.asarray(frame["R"]).reshape(3, 3) @ up
+    x0, y0, x1, y1 = frame["frustum"]
+    horizontal = np.linspace(x0, x1, cols)[None, :]
+    vertical = np.linspace(y0, y1, rows)[:, None]
+    elevation = (axis[2] + horizontal * axis[0] + vertical * axis[1]).astype("f")
+    # A tinted strip near the top can fall outside the sky mask. Include
+    # bright, low-chroma observations only well above the local horizon.
+    low = bgr.min(axis=-1)
+    bright = grade(low, 63, 109) * grade(bgr.max(axis=-1) - low, 68, 31)
+    weight = np.maximum(prior, bright * grade(elevation, 0.02, 0.095)) * grade(elevation, -0.029, 0.026)
+    mass = cv2.GaussianBlur(weight, (0, 0), 3.7)
+    if mass.max() < 0.12:
+        return image
+    mean = cv2.GaussianBlur(bgr * weight[:, :, None], (0, 0), 3.7) / np.maximum(0.001, mass[:, :, None])
+    target = np.asarray(reference, dtype="f")[None, None, ::-1] * 255
+    shift = np.clip(target - mean, -35, 35)
+    confidence = grade(mass, 0.04, 0.5) * np.minimum(1, weight * 1.22) * 0.82
+    delta = cv2.resize(shift * confidence[:, :, None], (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.clip(np.round(image.astype("f") + delta), 0, 255).astype("uint8")
+
+
 def extend(dense: Path, folder: Path, metadata, path, *, sizes_from=None):
     """Rebuild only the textures in a staging folder. Keep the depth inference and camera poses."""
     import cv2
@@ -119,7 +155,8 @@ def extend(dense: Path, folder: Path, metadata, path, *, sizes_from=None):
         local_up, height = local_surface(path, s, positions, up, frame)
         inv = regularize(frame, cam, sky, local_up, height, mpu)
         coverage = alpha(keep, inv, cam, strength)
-        rgba = np.dstack((img[rect], coverage))
+        colour = match_sky(img[rect], sky, frame, up, (path.get("sky") or {}).get("horizon"))
+        rgba = np.dstack((colour, coverage))
         if not cv2.imwrite(str(folder / file.name), rgba, [cv2.IMWRITE_WEBP_QUALITY, 92]):
             raise OSError(f"could not write {stem}")
         # Look back for a wider front-camera footprint. Pillar cameras see

@@ -93,7 +93,7 @@ The road edges and vertical objects can stretch or flicker. Occluded objects and
 
 `otrv backdrop` uses the quality extra and [Depth Anything V2 Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf). It fits relative depths to the calibrated landmarks, projects masked camera textures onto distant surfaces and fades out uncertain areas. It leaves out moving objects and sky. Fast changes in viewpoint can still cause texture shimmer. Open the viewer with `?detail=0` to compare against the splat alone behind the road and traffic. Use `--stride 2` or `--front-only` for a smaller bundle. Each depth estimate is made independently and the splat count stays unchanged.
 
-`--wide` reprojects masked pixels from nearby earlier and later camera positions to fill gaps at the sides of the front view. It follows the local road grade. This is an offline operation that can use future frames.
+`--wide` reprojects nearby earlier and later views to fill gaps at the sides of the front image. It follows the local road grade and retains the recorded sky. The front and pillar cameras see different tints through the glass. A broad colour adjustment uses the scene's measured horizon colour as a reference while preserving local cloud detail and the exclusion masks. This offline operation can use future frames.
 
 `--single-pass` captures the final WebGL frame as a lossless PNG before encoding. Leave it off for separate layers or generative enhancement. Frame caches distinguish the two capture modes.
 
