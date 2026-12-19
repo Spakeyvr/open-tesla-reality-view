@@ -25,7 +25,7 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import binary_closing, binary_opening, median_filter
 
-from . import holdout, sei, sky
+from . import holdout, hw4, sei, sky
 from .ingest import CAMS
 
 # Which cameras can see the same scene (spatially, allowing for car motion over time).
@@ -92,10 +92,15 @@ def video_fps(path: str) -> float:
     return float(num) / float(den or 1)
 
 
-def extract_frames(cams: dict, out: Path, start: float, dur: float, fps: float, width: int) -> None:
+def extract_frames(
+    cams: dict, out: Path, start: float, dur: float, fps: float, width: int, step: int | None = None
+) -> None:
     for cam, path in cams.items():
         d = out / "images" / cam
         d.mkdir(parents=True, exist_ok=True)
+        # ffmpeg's fps filter samples near a bin centre. A synchronized archive names the
+        # exact first exposure, so keep frames 0, step, ... instead of shifting all poses.
+        sample = f"select='not(mod(n,{step}))'" if step else f"fps={fps}"
         ff(
             "-ss",
             str(start),
@@ -104,7 +109,8 @@ def extract_frames(cams: dict, out: Path, start: float, dur: float, fps: float, 
             "-i",
             path,
             "-vf",
-            f"fps={fps},scale='min({width},iw)':-2",
+            f"{sample},scale='min({width},iw)':-2",
+            *(["-fps_mode", "vfr"] if step else []),
             "-q:v",
             "2",
             "-start_number",
@@ -586,6 +592,7 @@ def ego_mask_summary(egodir: Path, cams: list[str]) -> str:
 # with an old dense/ or splat would let `otrv bench` score (and `otrv view` show) the previous run.
 STALE_DIRS = (
     "images",
+    "instances",
     "masks",
     "sky",
     "viewer/cams",
@@ -602,6 +609,10 @@ STALE_DIRS = (
 )
 STALE_FILES = (
     "colmap.db",
+    hw4.CLOCK,
+    "exposures.csv",
+    "calibration.json",
+    "viewer/traffic.json",
     "sky.json",
     "viewer/collision.json",
     "recon_args.json",
@@ -649,6 +660,9 @@ def run(
         raise SystemExit("--mask-movers needs ultralytics: run `uv sync --extra movers` (~1 GB PyTorch download)")
     if sky_model and importlib.util.find_spec("transformers") is None:
         raise SystemExit("--sky-model needs transformers: run `uv sync --extra quality` (~1 GB PyTorch download)")
+    if not np.isfinite(fps) or fps <= 0 or width <= 0:
+        raise SystemExit("--fps and --width must be positive")
+    clock = hw4.window(Path(index), selected, start, dur, fps)
     out = Path(workdir) / name
     out.mkdir(parents=True, exist_ok=True)
     clear_stale(out)
@@ -656,12 +670,19 @@ def run(
     try:
         clip_label = f"{len(selected)} clips, " if len(selected) > 1 else ""
         print(f"[{name}] {clip_label}{len(cams)} cams, {start}s +{dur}s @ {fps} fps")
-        extract_frames(cams, out, start, dur, fps, width)
+        if clock:
+            extract_frames(cams, out, start, dur, fps, width, step=clock["step"])
+        else:
+            extract_frames(cams, out, start, dur, fps, width)
         start, fade = drop_fades(out, list(cams), start, fps)
         counts = {c: len(list((out / "images" / c).glob("*.jpg"))) for c in cams}
         if not counts or min(counts.values()) == 0:
             empty = [c for c, n in counts.items() if n == 0]
             raise SystemExit(f"ffmpeg extracted no frames for {', '.join(empty) or 'any camera'}; check --start/--dur")
+        if clock:
+            if len(set(counts.values())) > 1:
+                raise SystemExit("different synchronized frame counts after extraction")
+            hw4.save_window(out, clock, fade, min(counts.values()))
         actual_dur = round(min(counts.values()) / fps, 3)
         egodir = Path(index).parent / "egomask"
         print(ego_mask_summary(egodir, list(cams)))
@@ -669,7 +690,17 @@ def run(
         sky.write(out, list(cams), sky_model)
         print(f"pairs: {write_pairs(out, list(cams), fps=fps)}")
         write_rig_config(out, list(cams))
-        if len(selected) > 1:
+        if clock:
+            # Compact playback does not include dropped sequence numbers earlier in the clip.
+            samples = json.loads((out / hw4.CLOCK).read_text())["frames"]
+            by_seq = {r["frame_seq_no"]: r for p in front_sources for r in sei.extract(p)}
+            tel = telemetry([by_seq[s["seq"]] for s in samples], clock["fps"], 0, actual_dur, min_dt=0)
+            for s, row in zip(samples, tel, strict=True):
+                row["relativeHeading"] = s["yaw"]
+                row["seq"] = s["seq"]
+                row["mph"] = round(s["speed"] * 2.23694, 5)
+            write_viewer_assets(cams, out, start, actual_dur, stitched_tel=tel)
+        elif len(selected) > 1:
             tel = _stitch_telemetry(front_sources, start, actual_dur) if front_sources else []
             write_viewer_assets(cams, out, start, actual_dur, stitched_tel=tel)
         else:

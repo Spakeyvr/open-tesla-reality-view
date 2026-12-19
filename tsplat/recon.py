@@ -212,32 +212,41 @@ def sfm(
     return best
 
 
-def undistort(work: Path, model: Path) -> Path:
-    """Undistort to PINHOLE, then lay out for Brush: unique stems (<cam>/<cam>_00000.jpg),
-    TXT model, masks in dense/images/masks/<cam>_00000.png."""
+def _remap(src: Path, model: Path, dest: Path, pc=None) -> None:
+    if pc is not None:
+        pc.undistort_images(dest, model, src, jpeg_quality=98)
+    else:
+        sh(
+            "colmap",
+            "image_undistorter",
+            "--image_path",
+            str(src),
+            "--input_path",
+            str(model),
+            "--output_path",
+            str(dest),
+            "--output_type",
+            "COLMAP",
+        )
+
+
+def undistort(work: Path, model: Path, pc=None) -> Path:
+    """Undistort to PINHOLE for Brush. Use PyCOLMAP when supplied, else the system CLI."""
     dense = work / "dense"
     shutil.rmtree(dense, ignore_errors=True)
-    sh(
-        "colmap",
-        "image_undistorter",
-        "--image_path",
-        str(work / "images"),
-        "--input_path",
-        str(model),
-        "--output_path",
-        str(dense),
-        "--output_type",
-        "COLMAP",
-    )
-    _undistort_masks(work, model, work / "masks", dense / "images" / "masks")
-    if (work / "sky").is_dir():  # bench scores without sky; `recon --sky` decides how Brush sees it
-        _undistort_masks(work, model, work / "sky", dense / "sky")
+    _remap(work / "images", model, dense, pc)
+    _undistort_masks(work, model, work / "masks", dense / "images" / "masks", pc)
+    if (work / "sky").is_dir():
+        _undistort_masks(work, model, work / "sky", dense / "sky", pc)
 
     for f in list((dense / "images").glob("*/*.jpg")):
         if f.parent.name != "masks":
             f.rename(f.parent / f"{f.parent.name}_{f.name}")
     sp = dense / "sparse"
-    sh("colmap", "model_converter", "--input_path", str(sp), "--output_path", str(sp), "--output_type", "TXT")
+    if pc is not None:
+        pc.Reconstruction(sp).write_text(sp)
+    else:
+        sh("colmap", "model_converter", "--input_path", str(sp), "--output_path", str(sp), "--output_type", "TXT")
     for b in sp.glob("*.bin"):
         b.unlink()
     lines = (sp / "images.txt").read_text().splitlines()
@@ -276,7 +285,7 @@ def restore_dense(work: Path) -> Path:
     return dense
 
 
-def _undistort_masks(work: Path, model: Path, src: Path, dest: Path) -> None:
+def _undistort_masks(work: Path, model: Path, src: Path, dest: Path, pc=None) -> None:
     """Undistort per-frame masks (<src>/<cam>/<frame>.jpg.png) with the images' cameras, by running
     them through image_undistorter as images; binarised to dest/<cam>_<frame>.png."""
     stage, tmp = work / "_maskimgs", work / "_maskdense"
@@ -286,18 +295,7 @@ def _undistort_masks(work: Path, model: Path, src: Path, dest: Path) -> None:
         out = stage / m.parent.name / m.name[:-4]
         out.parent.mkdir(parents=True, exist_ok=True)
         Image.open(m).convert("RGB").save(out, quality=100)
-    sh(
-        "colmap",
-        "image_undistorter",
-        "--image_path",
-        str(stage),
-        "--input_path",
-        str(model),
-        "--output_path",
-        str(tmp),
-        "--output_type",
-        "COLMAP",
-    )
+    _remap(stage, model, tmp, pc)
     dest.mkdir(parents=True, exist_ok=True)
     for f in (tmp / "images").rglob("*.jpg"):
         a = np.asarray(Image.open(f).convert("L"))

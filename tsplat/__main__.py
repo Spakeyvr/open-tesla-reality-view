@@ -3,6 +3,7 @@
 otrv doctor                                check tools (ffmpeg, COLMAP 4+, Brush) and print fixes
 otrv setup-brush                           download + verify Brush v0.3.0 (the splat trainer)
 otrv ingest [--src /Volumes/X/TeslaCam]    copy + index footage into the data dir
+otrv import-hw4 DRIVE.zip --data DIR       verify and index a synchronized six-view ZIP
 otrv list                                  clips with 4+ cameras and their mean speed
 otrv suggest                               best 20 s windows of 10-40 mph driving, as prep commands
 otrv egomask                               optional, once: mask your car's body (needs 8+ clips)
@@ -42,6 +43,7 @@ from . import (
     enhance,
     georef,
     holdout,
+    hw4,
     ingest,
     mesh,
     prep,
@@ -289,6 +291,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="don't copy; just re-index the data dir (seconds per clip on first run to read speeds, then cached)",
     )
 
+    a = cmd("import-hw4", "verify a synchronized TeslaCam ZIP and import its six views and frame clock", data=True)
+    a.add_argument("archive", type=Path, help="ZIP containing sync.csv and TeslaCam/RecentClips")
+    a.add_argument("--rear-exclusion", type=Path, help="white pixels exclude edited areas of the rear image")
+
     a = cmd("list", "list indexed clips with camera count and mean speed", data=True)
     a.add_argument("--all", action="store_true", help="include clips with fewer than 4 cameras")
 
@@ -329,6 +335,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="segment the sky with UperNet/ADE20K instead of the brightness heuristic "
         "(needs `uv sync --extra quality`; ~0.7 s per frame on an M4)",
     )
+
+    a = cmd("segment", "detect road users and mask them before calibration (movers extra)")
+    a.add_argument("name", help="prepared run")
+    a.add_argument("--weights", type=Path, required=True, help="trusted local YOLO segmentation weights")
+    a.add_argument("--device", help="inference device, e.g. mps or cpu")
+    a.add_argument("--size", type=int, default=1152, help="detector image size")
+    a.add_argument("--batch", type=int, default=4, help="images per inference batch")
+    a.add_argument("--margin", type=int, default=5, help="extra pixels to exclude around each instance")
+
+    a = cmd("calibrate", "solve a synchronized HW4 window with PyCOLMAP and write the estimated camera rig")
+    a.add_argument("name", help="prepared run")
+    a.add_argument("--threads", type=int, default=8, help="CPU worker threads")
+    a.add_argument("--reuse-matches", action="store_true", help="reuse completed feature matches for this run")
+    a.add_argument("--sparse-only", action="store_true", help="stop before preparing training images")
 
     a = cmd(
         "recon",
@@ -854,6 +874,9 @@ def dispatch(args) -> None:
     elif c == "ingest":
         doctor.preflight("ingest")
         ingest.run(args.src, args.data, args.index_only, args.kinds, args.since)
+    elif c == "import-hw4":
+        doctor.preflight("ingest")
+        hw4.import_drive(args.archive, Path(args.data), args.rear_exclusion)
     elif c == "list":
         cmd_list(args)
     elif c == "suggest":
@@ -877,6 +900,29 @@ def dispatch(args) -> None:
             sky_model=args.sky_model,
             stitch=args.stitch,
         )
+    elif c == "segment":
+        from . import traffic
+
+        work = need_prep(args.name)
+        if (work / "colmap.db").exists() or (work / "instances").exists():
+            raise SystemExit("prepare a fresh run before changing its masks")
+        if args.margin < 0:
+            raise SystemExit("--margin cannot be negative")
+        traffic.segment(work, args.weights, args.device, args.size, args.batch)
+        traffic.mask_instances(work, args.margin)
+        meta = json.loads((work / "meta.json").read_text())
+        meta["mask_movers"] = True
+        (work / "meta.json").write_text(json.dumps(meta, indent=1))
+    elif c == "calibrate":
+        work = need_prep(args.name)
+        cmd = [sys.executable, "-m", "tsplat.rig", str(work), str(args.threads)]
+        if args.reuse_matches:
+            cmd.append("--reuse-matches")
+        if args.sparse_only:
+            cmd.append("--sparse-only")
+        child = subprocess.run(cmd)
+        if child.returncode:
+            raise SystemExit(130 if child.returncode == -2 else child.returncode)
     elif c == "recon":
         cmd_recon(args)
     elif c == "clean":
@@ -928,9 +974,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         dispatch(args)
     except KeyboardInterrupt:
-        if args.debug:
-            raise
-        sys.exit("\ninterrupted")
+        print("\nStopped.", file=sys.stderr)
+        raise SystemExit(130) from None
     except subprocess.CalledProcessError as e:
         if args.debug:
             raise
