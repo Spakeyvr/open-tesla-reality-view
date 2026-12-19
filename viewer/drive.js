@@ -112,7 +112,7 @@ async function start() {
     tile.dataset.camera = cam;
     video.muted = true;
     video.playsInline = true;
-    video.preload = "auto";
+    video.preload = "metadata";
     video.setAttribute("aria-hidden", "true");
     video.addEventListener("loadedmetadata", () => { video.currentTime = (index + 0.02) / fps; });
     video.addEventListener("seeked", () => { if (cam === selected) paint(); });

@@ -55,6 +55,19 @@ def test_full_file_without_range(server):
     assert r.status == 200 and body == BODY
 
 
+def test_open_video_ranges_yield_connections_and_resume_at_the_next_byte(server, monkeypatch):
+    monkeypatch.setattr(serve, "_VIDEO_CHUNK", 600)
+    first, a = get(server, {"Range": "bytes=0-"})
+    assert first.status == 206 and first.getheader("Content-Range") == "bytes 0-599/1024"
+    assert first.getheader("Content-Length") == "600"
+    second, b = get(server, {"Range": "bytes=600-"})
+    assert second.status == 206 and second.getheader("Content-Range") == "bytes 600-1023/1024"
+    assert a + b == BODY
+    for rng in ("bytes=0-1023", "bytes=-1024"):
+        assert get(server, {"Range": rng})[1] == BODY
+    assert get(server)[1] == BODY
+
+
 @pytest.mark.parametrize(
     ("rng", "start", "end"), [("bytes=0-9", 0, 9), ("bytes=1000-", 1000, 1023), ("bytes=-24", 1000, 1023)]
 )

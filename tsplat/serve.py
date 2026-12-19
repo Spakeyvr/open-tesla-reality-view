@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+_VIDEO_CHUNK = 2 * 1024 * 1024
 
 
 def parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -50,6 +51,11 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             return None
         start, end = span
+        # Six long, paused camera transfers can consume every HTTP/1 connection
+        # and starve the chase video. Let the browser request the next block
+        # when ready. Explicit byte ranges and ordinary downloads stay intact.
+        if rng.strip().endswith("-") and path.lower().endswith(".mp4"):
+            end = min(end, start + _VIDEO_CHUNK - 1)
         f = open(path, "rb")  # closed by the base handler after copyfile
         f.seek(start)
         self.send_response(206)
