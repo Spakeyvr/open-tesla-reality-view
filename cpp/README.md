@@ -129,16 +129,18 @@ SSH, in CI, or on a machine without WebGL (`otrv snapshot drive1 --t 10 --cam ch
 forward pass from the 3D Gaussian Splatting paper, the one Brush trains with and the viewer draws:
 
 1. **Project.** Each Gaussian's covariance `R S Sᵀ Rᵀ` goes to camera space and through the
-   Jacobian of the perspective projection at its mean (clamped to 1.3x the frustum, as 3DGS does,
-   so splats near the image edge don't blow up), plus a 0.3 px² low-pass on the 2D covariance.
+   Jacobian of the perspective projection at its mean. The clamp adds 15% of the image size
+   beyond each edge relative to the principal point. The covariance gets a 0.3 px² low-pass.
    Colour is spherical harmonics (degree 0-3, the 3DGS basis) along the camera-to-splat ray.
-2. **Bin and sort.** Each projected ellipse's 3σ bounding box marks the 16x16 tiles it touches. A
+2. **Bin and sort.** Each projected ellipse's bounds at 1/255 opacity mark the 16x16 tiles it touches. A
    counting sort puts the (tile, splat) pairs into per-tile lists, then each tile is sorted by depth
    in parallel (stable, so ties fall back to file order). The order matches one global sort on
    (tile, depth, index), and so does the output.
-3. **Composite.** Each tile is a task: each pixel walks its tile's list front to back, alpha
-   `min(0.99, o·exp(-½ dᵀ Σ⁻¹ d))`, skipping contributions under 1/255 and stopping once
-   transmittance drops below 10⁻⁴.
+3. **Composite.** Each pixel walks its tile's list front to back. Alpha is
+   `min(0.999, o·exp(-½ dᵀ Σ⁻¹ d))`. The renderer skips contributions under 1/255 and stops
+   when transmittance reaches 10⁻⁴ or less.
+
+The projection and alpha conventions follow [Brush 0.3.0](https://github.com/ArthurBrussee/brush/tree/v0.3.0/crates/brush-render/src/shaders).
 
 **Does it match Brush?** Brush saves its own renders of held-out views (`otrv recon --eval`). All 13
 held-out views of a trained run, re-rendered here from the same COLMAP cameras (`otrv-render

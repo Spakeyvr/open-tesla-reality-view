@@ -19,7 +19,7 @@ namespace {
 
 constexpr int kTile = 16;
 constexpr float kMinAlpha = 1.0f / 255.0f;
-constexpr float kMaxAlpha = 0.99f;
+constexpr float kMaxAlpha = 0.999f;
 constexpr float kMinTransmittance = 1e-4f;
 
 // ---------------------------------------------------------------------------------------------
@@ -354,7 +354,10 @@ Image render(const Gaussians& g, const Camera& cam, const RenderOptions& opts, R
   std::vector<float> depth(n, -1.0f);       // < 0: culled
   std::vector<std::array<int, 4>> rect(n);  // tile rect [x0, y0, x1, y1)
   const Vec3 centre = cam.centre();
-  const double lim_x = 1.3 * 0.5 * cam.width / cam.fx, lim_y = 1.3 * 0.5 * cam.height / cam.fy;
+  // Brush pads each edge of the undistorted image by 15%. On the HW4
+  // wide cameras the principal point can be well away from the midpoint.
+  const double min_x = (-0.15 * cam.width - cam.cx) / cam.fx, max_x = (1.15 * cam.width - cam.cx) / cam.fx;
+  const double min_y = (-0.15 * cam.height - cam.cy) / cam.fy, max_y = (1.15 * cam.height - cam.cy) / cam.fy;
   constexpr std::size_t kChunk = 4096;
   parallel_for((n + kChunk - 1) / kChunk, [&](std::size_t chunk) {
     for (std::size_t i = chunk * kChunk; i < std::min(n, (chunk + 1) * kChunk); ++i) {
@@ -377,7 +380,7 @@ Image render(const Gaussians& g, const Camera& cam, const RenderOptions& opts, R
           m[r][c] = v * s[c];
         }
       // Jacobian of the projection at the (frustum-clamped) mean.
-      const double tx = std::clamp(x / z, -lim_x, lim_x) * z, ty = std::clamp(y / z, -lim_y, lim_y) * z;
+      const double tx = std::clamp(x / z, min_x, max_x) * z, ty = std::clamp(y / z, min_y, max_y) * z;
       const double j00 = cam.fx / z, j02 = -cam.fx * tx / (z * z), j11 = cam.fy / z, j12 = -cam.fy * ty / (z * z);
       // rows of J * T (2x3)
       double u[3], v[3];
@@ -389,17 +392,20 @@ Image render(const Gaussians& g, const Camera& cam, const RenderOptions& opts, R
                v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + opts.dilation};
       const double det = cov[0] * cov[2] - cov[1] * cov[1];
       if (!std::isfinite(det) || det <= 0) continue;
-      const double mid = 0.5 * (cov[0] + cov[2]);
-      const double lambda = mid + std::sqrt(std::max(0.1, mid * mid - det));
-      const double radius = std::ceil(3.0 * std::sqrt(lambda));
+      // The ellipse at the rasterizer's alpha cutoff can reach beyond 3 sigma.
+      // Use its exact axis-aligned support, including the last partial tile.
+      const float opacity = static_cast<float>(1.0 / (1.0 + std::exp(-double{g.opacity[i]})));
+      if (opacity < kMinAlpha) continue;
+      const double extent = 2.0 * std::log(double{opacity} * 255.0);
+      const double rx = std::sqrt(extent * cov[0]), ry = std::sqrt(extent * cov[2]);
       const double mx = cam.fx * x / z + cam.cx, my = cam.fy * y / z + cam.cy;
-      if (!std::isfinite(radius) || !std::isfinite(mx) || !std::isfinite(my) ||
+      if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(mx) || !std::isfinite(my) ||
           std::abs(mx) > std::numeric_limits<float>::max() || std::abs(my) > std::numeric_limits<float>::max()) continue;
       const auto tile_bound = [](double value, int limit) {
         return static_cast<int>(std::clamp(std::floor(value / kTile), 0.0, static_cast<double>(limit)));
       };
-      const int x0 = tile_bound(mx - radius, tiles_x), x1 = tile_bound(mx + radius + kTile - 1, tiles_x);
-      const int y0 = tile_bound(my - radius, tiles_y), y1 = tile_bound(my + radius + kTile - 1, tiles_y);
+      const int x0 = tile_bound(mx - rx, tiles_x), x1 = tile_bound(mx + rx + kTile, tiles_x);
+      const int y0 = tile_bound(my - ry, tiles_y), y1 = tile_bound(my + ry + kTile, tiles_y);
       if (x0 >= x1 || y0 >= y1) continue;
 
       const Vec3 dir = normalized({pw[0] - centre[0], pw[1] - centre[1], pw[2] - centre[2]});
@@ -408,7 +414,7 @@ Image render(const Gaussians& g, const Camera& cam, const RenderOptions& opts, R
                    static_cast<float>(cov[2] / det),
                    static_cast<float>(-cov[1] / det),
                    static_cast<float>(cov[0] / det),
-                   static_cast<float>(1.0 / (1.0 + std::exp(-double{g.opacity[i]}))),
+                   opacity,
                    eval_sh(g.sh_degree, &g.sh[i * k_sh * 3], dir)};
       depth[i] = static_cast<float>(z);
       rect[i] = {x0, y0, x1, y1};
@@ -472,7 +478,7 @@ Image render(const Gaussians& g, const Camera& cam, const RenderOptions& opts, R
           const float a = static_cast<float>(std::min(static_cast<double>(kMaxAlpha), s.opacity * std::exp(power)));
           if (a < kMinAlpha) continue;
           const float next = T * (1 - a);
-          if (next < kMinTransmittance) break;
+          if (next <= kMinTransmittance) break;
           for (int ch = 0; ch < 3; ++ch) c[static_cast<std::size_t>(ch)] += s.rgb[static_cast<std::size_t>(ch)] * a * T;
           T = next;
         }

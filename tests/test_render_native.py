@@ -68,43 +68,36 @@ def reference_render(scene, cam, bg=(0.0, 0.0, 0.0)):
     R, t = np.array(cam.R), np.array(cam.t)
     centre = -R.T @ t
     k = (deg + 1) ** 2
-    tiles_x, tiles_y = math.ceil(W / 16), math.ceil(H / 16)
-    lim_x, lim_y = 1.3 * 0.5 * W / cam.fx, 1.3 * 0.5 * H / cam.fy
     proj = []
     for i in range(len(op)):
         x, y, z = R @ pos[i] + t
         if z < 0.01:
             continue
         T = R @ quat_matrix(rot[i]) @ np.diag(np.exp(ls[i]))
-        tx, ty = np.clip(x / z, -lim_x, lim_x) * z, np.clip(y / z, -lim_y, lim_y) * z
+        # Clamp in image space, independently of the renderer's normalized limits.
+        mx, my = cam.fx * x / z + cam.cx, cam.fy * y / z + cam.cy
+        tx = (np.clip(mx, -0.15 * W, 1.15 * W) - cam.cx) * z / cam.fx
+        ty = (np.clip(my, -0.15 * H, 1.15 * H) - cam.cy) * z / cam.fy
         J = np.array([[cam.fx / z, 0, -cam.fx * tx / z**2], [0, cam.fy / z, -cam.fy * ty / z**2]])
         cov = J @ T @ T.T @ J.T + 0.3 * np.eye(2)
         det = np.linalg.det(cov)
         if det <= 0:
             continue
-        mid = 0.5 * (cov[0, 0] + cov[1, 1])
-        r = math.ceil(3 * math.sqrt(mid + math.sqrt(max(0.1, mid * mid - det))))
-        mx, my = cam.fx * x / z + cam.cx, cam.fy * y / z + cam.cy
-        x0, x1 = (min(max(math.floor(v), 0), tiles_x) for v in ((mx - r) / 16, (mx + r + 15) / 16))
-        y0, y1 = (min(max(math.floor(v), 0), tiles_y) for v in ((my - r) / 16, (my + r + 15) / 16))
-        if x0 >= x1 or y0 >= y1:
-            continue
         d = pos[i] - centre
         rgb = np.maximum(0, 0.5 + sh_basis(d / np.linalg.norm(d), deg) @ sh[i].reshape(k, 3))
-        proj.append((np.float32(z), i, mx, my, np.linalg.inv(cov), 1 / (1 + math.exp(-op[i])), rgb, (x0, y0, x1, y1)))
+        proj.append((np.float32(z), i, mx, my, np.linalg.inv(cov), 1 / (1 + math.exp(-op[i])), rgb))
     proj.sort(key=lambda p: (p[0], p[1]))
     yy, xx = np.mgrid[0:H, 0:W] + 0.5
-    tile_x, tile_y = (xx // 16).astype(int), (yy // 16).astype(int)
     C = np.zeros((H, W, 3))
     Tr = np.ones((H, W))
     live = np.ones((H, W), bool)
-    for _, _, mx, my, conic, opacity, rgb, (x0, y0, x1, y1) in proj:
+    for _, _, mx, my, conic, opacity, rgb in proj:
         dx, dy = mx - xx, my - yy
         power = -0.5 * (conic[0, 0] * dx * dx + conic[1, 1] * dy * dy) - conic[0, 1] * dx * dy
-        a = np.minimum(0.99, opacity * np.exp(np.minimum(power, 0)))
-        use = live & (power <= 0) & (a >= 1 / 255) & (tile_x >= x0) & (tile_x < x1) & (tile_y >= y0) & (tile_y < y1)
+        a = np.minimum(0.999, opacity * np.exp(np.minimum(power, 0)))
+        use = live & (power <= 0) & (a >= 1 / 255)
         nxt = Tr * (1 - a)
-        stop = use & (nxt < 1e-4)
+        stop = use & (nxt <= 1e-4)
         live &= ~stop
         use &= ~stop
         C[use] += (a * Tr)[use, None] * rgb
@@ -143,6 +136,24 @@ def test_matches_brute_force(degree):
     assert np.percentile(diff, 99.9) < 1e-4, np.percentile(diff, 99.9)
     assert diff.max() < 2e-3, diff.max()
     assert np.abs(alpha - want_alpha).max() < 2e-3
+
+
+def test_off_axis_wide_camera_includes_a_splat_beyond_the_edge():
+    # Off-centre lens, a nearly opaque splat and an oblique, clipped footprint.
+    scene = (
+        np.array([[0, 0, 4], [4.1, 0, 3]]),
+        np.log([[0.55, 0.55, 0.55], [0.12, 0.28, 1.4]]),
+        np.array([[1, 0, 0, 0], [1, 0, 0, 0]]),
+        np.array([14.0, 2.0]),
+        np.zeros((2, 3)),
+        0,
+    )
+    cam = otrv_native.Camera.from_colmap((1, 0, 0, 0), (0, 0, 0), 83, 61, 43, 41, 52.5, 33.5)
+    _, alpha, _ = otrv_native.render(native(scene), cam)
+    _, want = reference_render(scene, cam)
+    assert alpha[33, 52] >= 0.999 - 1e-6
+    assert want[33, 82] > 0.1
+    np.testing.assert_allclose(alpha, want, atol=1e-5)
 
 
 def test_camera_conventions():
