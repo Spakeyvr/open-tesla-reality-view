@@ -26,7 +26,9 @@ PALETTE = (
     ("blue", (96, 85, 45), (133, 255, 255)),
     ("brown", (5, 60, 55), (27, 255, 158)),
     ("red", (0, 100, 95), (9, 255, 255)),
+    ("regulatory", (0, 0, 119), (179, 71, 255)),
 )
+WHITE = 5
 
 
 class _Exposure(NamedTuple):
@@ -67,6 +69,51 @@ def _diamonds(mask):
         yield q
 
 
+def _neutral(hsv):
+    """Propose pale signs that have dark markings inside the border.
+
+    The same road can be in sun and in shadow. Thresholds at several
+    luminances separate the reflective face from its surroundings. Open
+    the mask to disconnect thin poles, then keep one proposal per centre.
+    """
+    import cv2
+
+    _, lo, hi = PALETTE[WHITE]
+    h, w = hsv.shape[:2]
+    value = cv2.bitwise_and(hsv[:, :, 2], cv2.inRange(hsv, lo, hi))
+    proposals = []
+    for level in (125, 148, 169, 192, 218):
+        mask = cv2.threshold(value, level, 255, cv2.THRESH_BINARY)[1]
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 3), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            x, y, a, b = cv2.boundingRect(contour)
+            if min(a, b) < 10 or max(a, b) > w * 0.28 or not 0.42 < a / b < 1.4 or min(x, y, w - x - a, h - y - b) < 2:
+                continue
+            hull = cv2.convexHull(contour)
+            rect = cv2.minAreaRect(hull)
+            area = cv2.contourArea(hull)
+            if area < 88 or abs((rect[2] + 45) % 90 - 45) > 16 or area < 0.81 * rect[1][0] * rect[1][1]:
+                continue
+            q = cv2.boxPoints(rect).astype(float)
+            center = q.mean(0)
+            q = q[np.argsort(np.arctan2(*(q - center).T[::-1]))]
+            q = np.roll(q, -np.argmin(q.sum(1)), axis=0)
+            length = np.linalg.norm(q - np.roll(q, 1, axis=0), axis=1)
+            if not 0.48 < length[1] / length[0] < 1.16:
+                continue
+            inside = value[y + b // 5 : y + b - b // 5, x + a // 5 : x + a - a // 5]
+            if 0.04 <= (inside < level).mean() <= 0.72:
+                proposals.append((area, q))
+    centers = []
+    for area, q in sorted(proposals, key=lambda item: -item[0]):
+        center = q.mean(axis=0)
+        if centers and np.min(np.linalg.norm(centers - center, axis=1)) < 0.32 * np.sqrt(area):
+            continue
+        centers.append(center)
+        yield q
+
+
 def _detect(bgr):
     import cv2
 
@@ -77,6 +124,10 @@ def _detect(bgr):
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     out = []
     for color, (_, lo, hi) in enumerate(PALETTE):
+        if color == WHITE:
+            for q in _neutral(hsv):
+                out.append(np.r_[WHITE, 0, ((q + 0.5) / ratio - 0.5).ravel()])
+            continue
         mask = cv2.inRange(hsv, lo, hi)
         if color == 4:
             mask |= cv2.inRange(hsv, (168, 100, 95), (179, 255, 255))
@@ -131,7 +182,7 @@ def _scan(front, cache, first=0, last=None):
 
     step = max(1, round(float(front.fps) / 10))
     last = len(front.pts) if last is None else last
-    key = hashlib.sha256(f"panels3/{front.digest}/{step}/{first}/{last}".encode()).hexdigest()
+    key = hashlib.sha256(f"panels4/{front.digest}/{step}/{first}/{last}".encode()).hexdigest()
     path = cache / (key + ".npy")
     if path.exists():
         return np.load(path)
@@ -508,6 +559,28 @@ def _consistent(rows, motion, cam, shape, point):
     return np.linalg.norm(centers[0] - centers[1]) < 0.45 and np.median(errors) < 5.5
 
 
+def _printed_face(texture):
+    """Look for enclosed dark markings on the rectified pale surface.
+
+    Sky between poles and windows in a building can yield good geometric
+    fits. Their contrast tends to be concentrated at the outside instead
+    of in the printed area. Skip the very edge including the dark keyline.
+    """
+    import cv2
+
+    face = cv2.resize(texture[:, :, :3], (100, 100), interpolation=cv2.INTER_AREA)
+    if (cv2.cvtColor(face, cv2.COLOR_BGR2HSV)[:, :, 1] > 100).mean() > 0.10:
+        return False
+    gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
+    y, x = np.mgrid[-50:50, -50:50]
+    r = np.maximum(abs(x), abs(y))
+    center = gray[r < 38]
+    rim = gray[(r > 36) & (r < 43)]
+    threshold = np.percentile(center, 80) - 16
+    ink = (center < threshold).mean()
+    return ink > 0.04 and ink > (rim < threshold).mean()
+
+
 def _panel(group, point, motion, cam, shape, limits):
     """Require independent views agreeing on both appearance and metric size."""
     import cv2
@@ -562,6 +635,8 @@ def _panel(group, point, motion, cam, shape, limits):
     best = max(np.flatnonzero(valid), key=lambda k: group[k].sharpness * similarity[k] ** 0.45)
     texture = group[best].texture
     if min(texture.shape[:2]) < 36 or max(texture.shape[:2]) < 80:
+        return
+    if int(rows[0, 1]) == WHITE and not _printed_face(texture):
         return
     # Correct to the final bundle-adjusted aspect ratio, preserving resolution.
     density = max(texture.shape[1] / w, texture.shape[0] / h)
@@ -659,7 +734,7 @@ def _cached(clip, motion, cam, root, boxes, cuts):
     front = clip.streams["front"]
     first = clip.first
     last = first + len(front.pts)
-    key = hashlib.sha256(f"survey4/{front.digest}/{first}/{last}/{front.fps}/{front.size}".encode())
+    key = hashlib.sha256(f"survey5/{front.digest}/{first}/{last}/{front.fps}/{front.size}".encode())
     for data in (cuts, motion.align, motion.pos[first:last], motion.basis[first:last], motion.distance[first:last]):
         key.update(np.asarray(data).tobytes())
     for i in range(first, last):

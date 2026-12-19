@@ -69,6 +69,33 @@ def test_color_and_silhouette_proposals():
     np.testing.assert_allclose(np.ptp(rectangle, axis=0), [300, 104], atol=6)
 
 
+@pytest.mark.parametrize("intensity", [155, 232])
+def test_pale_panel_keeps_ink_and_rejects_empty_or_inclined_shapes(intensity):
+    cv2 = pytest.importorskip("cv2")
+    image = np.full((480, 860, 3), 68, np.uint8)
+    pale = (intensity,) * 3
+    dark = (35, 38, 40)
+    cv2.rectangle(image, (95, 74), (155, 150), pale, -1)
+    cv2.rectangle(image, (124, 149), (125, 300), pale, -1)  # thin support
+    cv2.putText(image, "30", (100, 133), cv2.FONT_HERSHEY_SIMPLEX, 1.24, dark, 4)
+    cv2.rectangle(image, (260, 74), (320, 150), pale, -1)  # empty wall
+    cv2.rectangle(image, (701, 52), (708, 280), pale, -1)  # pole
+    corners = cv2.boxPoints(((510, 130), (62, 84), 32)).astype(np.int32)
+    cv2.fillConvexPoly(image, corners, pale)
+    cv2.circle(image, (510, 130), 15, dark, -1)
+    rows = signs._detect(image)
+    (proposal,) = rows[rows[:, 0] == signs.WHITE]
+    np.testing.assert_allclose(proposal[2:].reshape(4, 2).mean(axis=0), [125, 112], atol=3)
+    assert signs._printed_face(image[74:151, 95:156])
+    assert not signs._printed_face(image[74:151, 260:321])
+    # A gap between buildings with a small patch of dark background
+    # may have high overall contrast and apparently stable corners.
+    gap = np.full((94, 88, 3), pale, np.uint8)
+    gap[:14] = gap[:, :14] = gap[:, -13:] = dark
+    gap[30:44, 37:70] = dark
+    assert not signs._printed_face(gap)
+
+
 def test_build_keeps_observed_markings_and_alpha(tmp_path, monkeypatch):
     cv2 = pytest.importorskip("cv2")
     rec, motion, _, size, expected, rows = scene()
